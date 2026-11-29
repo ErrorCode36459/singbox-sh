@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 077
 
 # -----------------------
 # 彩色输出函数
@@ -253,6 +254,7 @@ echo ""
 echo "请输入节点连接 IP 或 DDNS域名(留空默认出口IP):"
 read -r CUSTOM_IP
 CUSTOM_IP="$(echo "$CUSTOM_IP" | tr -d '[:space:]')"
+[[ "$CUSTOM_IP" =~ ^[A-Za-z0-9._:-]*$ ]] || { err "IP 或域名格式无效"; exit 1; }
 
 # 如果用户选择了 Reality 协议，询问 server_name(SNI)
 REALITY_SNI=""
@@ -261,6 +263,7 @@ if $ENABLE_REALITY; then
     echo "请输入 Reality 的 SNI(留空默认 addons.mozilla.org):"
     read -r REALITY_SNI
     REALITY_SNI="$(echo "${REALITY_SNI:-addons.mozilla.org}" | tr -d '[:space:]')"
+    [[ "$REALITY_SNI" =~ ^[A-Za-z0-9.-]+$ ]] || { err "SNI 格式无效"; exit 1; }
 else
     # 也设默认，方便后续统一处理（若未选 reality，也写入缓存以便 sb 读取）
     REALITY_SNI="addons.mozilla.org"
@@ -379,13 +382,13 @@ install_singbox() {
         alpine)
             info "使用 Edge 仓库安装 sing-box"
             apk update || { err "apk update 失败"; exit 1; }
-            apk add --repository=http://dl-cdn.alpinelinux.org/alpine/edge/community sing-box || {
+            apk add --repository=https://dl-cdn.alpinelinux.org/alpine/edge/community sing-box || {
                 err "sing-box 安装失败"
                 exit 1
             }
             ;;
         debian|redhat)
-            bash <(curl -fsSL https://sing-box.app/install.sh) || {
+            curl -fsSL https://sing-box.app/install.sh | sh || {
                 err "sing-box 安装失败"
                 exit 1
             }
@@ -434,7 +437,7 @@ generate_reality_keys() {
         exit 1
     }
     
-    if [ -z "$REALITY_PK" ] || [ -z "$REALITY_PUB" ] || [ -z "$REALITY_SID" ]; then
+    if [[ -z "$REALITY_PK" || -z "$REALITY_PUB" || ! "$REALITY_SID" =~ ^[0-9a-fA-F]{16}$ ]]; then
         err "Reality 密钥生成结果为空"
         exit 1
     fi
@@ -486,8 +489,9 @@ create_config() {
     mkdir -p "$(dirname "$CONFIG_PATH")"
 
     # 构建 inbounds 内容（使用临时文件避免字符串处理问题）
-    local TEMP_INBOUNDS="/tmp/singbox_inbounds_$.json"
-    > "$TEMP_INBOUNDS"
+    local TEMP_INBOUNDS candidate
+    TEMP_INBOUNDS=$(mktemp) || return 1
+    candidate=$(mktemp "${CONFIG_PATH}.candidate.XXXXXX") || { rm -f "$TEMP_INBOUNDS"; return 1; }
     
     local need_comma=false
     
@@ -600,33 +604,41 @@ INBOUND_REALITY
     fi
 
     # 生成最终配置
-    cat > "$CONFIG_PATH" <<'CONFIG_HEAD'
+    cat > "$candidate" <<'CONFIG_HEAD'
 {
   "log": {
     "level": "info",
     "timestamp": true
   },
+  "dns": {"servers": [{"type": "local", "tag": "local-dns"}], "final": "local-dns"},
   "inbounds": [
-CONFIG_HEAD
     
-    cat "$TEMP_INBOUNDS" >> "$CONFIG_PATH"
+    cat "$TEMP_INBOUNDS" >> "$candidate"
     
-    cat >> "$CONFIG_PATH" <<'CONFIG_TAIL'
+    cat >> "$candidate" <<'CONFIG_TAIL'
   ],
   "outbounds": [
     {
       "type": "direct",
       "tag": "direct-out"
     }
-  ]
+  ],
+  "route": {"default_domain_resolver": "local-dns", "final": "direct-out"}
 }
 CONFIG_TAIL
 
     rm -f "$TEMP_INBOUNDS"
 
-    sing-box check -c "$CONFIG_PATH" >/dev/null 2>&1 \
-       && info "配置文件验证通过" \
-       || warn "配置文件验证失败,但继续执行"
+    if ! sing-box check -c "$candidate"; then
+        rm -f "$candidate"
+        err "配置校验失败，未覆盖原配置"
+        return 1
+    fi
+    if [ -f "$CONFIG_PATH" ]; then
+        cp -p "$CONFIG_PATH" "${CONFIG_PATH}.bak.$(date +%s)" || { rm -f "$candidate"; return 1; }
+    fi
+    mv "$candidate" "$CONFIG_PATH"
+    info "配置文件验证通过"
 
     # 保存配置缓存（追加/覆盖）
     cat > /etc/sing-box/.config_cache <<CACHEEOF
@@ -776,6 +788,23 @@ url_decode() {
     printf '%b' "${data//%/\\x}"
 }
 
+stage_config() {
+    local candidate backup
+    candidate=$(mktemp "${CONFIG_PATH}.candidate.XXXXXX") || return 1
+    if ! cat > "$candidate" || ! sing-box check -c "$candidate"; then
+        rm -f "$candidate"
+        err "配置校验失败，未覆盖原配置"
+        return 1
+    fi
+    backup=$(mktemp "${CONFIG_PATH}.bak.XXXXXX") || { rm -f "$candidate"; return 1; }
+    if ! cp -p "$CONFIG_PATH" "$backup" || ! chmod 600 "$backup" || ! mv "$candidate" "$CONFIG_PATH"; then
+        rm -f "$candidate"
+        err "配置备份或替换失败"
+        return 1
+    fi
+    info "配置已备份: $backup" >&2
+}
+
 configure_relay_outbound() {
     if [ "${INSTALL_MODE:-server}" != "relay" ]; then
         return 0
@@ -839,7 +868,8 @@ configure_relay_outbound() {
       --argjson port "$LANDING_PORT" \
       --arg method "$LANDING_METHOD" \
       --arg password "$LANDING_PASSWORD" '
-      . as $root
+      .dns = (.dns // {"servers":[{"type":"local","tag":"local-dns"}],"final":"local-dns"})
+      | . as $root
       | ($root.inbounds | map(.tag)) as $in_tags
       | .outbounds = (
           [.outbounds[] | select(.tag != "landing-out")]
@@ -861,9 +891,10 @@ configure_relay_outbound() {
               "outbound": "landing-out"
             }
           ],
-          "final": "landing-out"
+          "final": "landing-out",
+          "default_domain_resolver": ($root.route.default_domain_resolver // $root.dns.final // $root.dns.servers[0].tag)
         }
-      ' "$CONFIG_PATH" > "${CONFIG_PATH}.tmp" && mv "${CONFIG_PATH}.tmp" "$CONFIG_PATH"
+      ' "$CONFIG_PATH" | stage_config || exit 1
 
     if sing-box check -c "$CONFIG_PATH" >/dev/null 2>&1; then
         info "线路机配置校验通过"
@@ -1004,6 +1035,7 @@ info "正在创建 sb 管理面板: $SB_PATH"
 cat > "$SB_PATH" <<'SB_SCRIPT'
 #!/usr/bin/env bash
 set -euo pipefail
+umask 077
 
 info() { echo -e "\033[1;34m[INFO]\033[0m $*"; }
 warn() { echo -e "\033[1;33m[WARN]\033[0m $*"; }
@@ -1012,6 +1044,11 @@ err()  { echo -e "\033[1;31m[ERR]\033[0m $*" >&2; }
 CONFIG_PATH="/etc/sing-box/config.json"
 CACHE_FILE="/etc/sing-box/.config_cache"
 SERVICE_NAME="sing-box"
+
+if [ "$(id -u)" != "0" ]; then
+    err "管理面板需要 root 权限"
+    exit 1
+fi
 
 # 检测系统
 detect_os() {
@@ -1039,16 +1076,63 @@ detect_os
 
 # 服务控制
 service_start() {
-    [ "$OS" = "alpine" ] && rc-service "$SERVICE_NAME" start || systemctl start "$SERVICE_NAME"
+    if [ "$OS" = "alpine" ]; then
+        rc-service "$SERVICE_NAME" start
+    else
+        systemctl start "$SERVICE_NAME"
+    fi
 }
 service_stop() {
-    [ "$OS" = "alpine" ] && rc-service "$SERVICE_NAME" stop || systemctl stop "$SERVICE_NAME"
+    if [ "$OS" = "alpine" ]; then
+        rc-service "$SERVICE_NAME" stop
+    else
+        systemctl stop "$SERVICE_NAME"
+    fi
 }
 service_restart() {
-    [ "$OS" = "alpine" ] && rc-service "$SERVICE_NAME" restart || systemctl restart "$SERVICE_NAME"
+    if [ "$OS" = "alpine" ]; then
+        rc-service "$SERVICE_NAME" restart
+    else
+        systemctl restart "$SERVICE_NAME"
+    fi
 }
 service_status() {
-    [ "$OS" = "alpine" ] && rc-service "$SERVICE_NAME" status || systemctl status "$SERVICE_NAME" --no-pager
+    if [ "$OS" = "alpine" ]; then
+        rc-service "$SERVICE_NAME" status
+    else
+        systemctl status "$SERVICE_NAME" --no-pager
+    fi
+}
+
+# 事务式配置修改：校验、备份、替换、重启；启动失败时恢复旧配置。
+apply_config() {
+    local candidate backup
+    candidate=$(mktemp "${CONFIG_PATH}.candidate.XXXXXX") || return 1
+    if ! cat > "$candidate" || ! sing-box check -c "$candidate"; then
+        rm -f "$candidate"
+        err "配置校验失败，未覆盖原配置"
+        return 1
+    fi
+    backup=$(mktemp "${CONFIG_PATH}.bak.XXXXXX") || { rm -f "$candidate"; return 1; }
+    if ! cp -p "$CONFIG_PATH" "$backup" || ! chmod 600 "$backup" || ! mv "$candidate" "$CONFIG_PATH"; then
+        rm -f "$candidate"
+        err "配置备份或替换失败"
+        return 1
+    fi
+    info "配置已备份: $backup" >&2
+    if ! service_restart; then
+        err "服务重启失败，尝试恢复旧配置"
+        cp -p "$backup" "$CONFIG_PATH" || return 1
+        service_restart || warn "旧配置已恢复，但服务启动失败"
+        return 1
+    fi
+    sleep 1
+    if ! service_status >/dev/null 2>&1; then
+        err "服务状态异常，恢复旧配置"
+        cp -p "$backup" "$CONFIG_PATH" || return 1
+        service_restart || warn "旧配置已恢复，但服务启动失败"
+        return 1
+    fi
 }
 
 # 生成随机值
@@ -1091,27 +1175,27 @@ read_config() {
 
     # 读取各协议配置
     if [ "${ENABLE_SS:-false}" = "true" ]; then
-        SS_PORT=$(jq -r '.inbounds[] | select(.type=="shadowsocks") | .listen_port // empty' "$CONFIG_PATH" | head -n1)
-        SS_PSK=$(jq -r '.inbounds[] | select(.type=="shadowsocks") | .password // empty' "$CONFIG_PATH" | head -n1)
-        SS_METHOD=$(jq -r '.inbounds[] | select(.type=="shadowsocks") | .method // empty' "$CONFIG_PATH" | head -n1)
+        SS_PORT=$(jq -r '.inbounds[] | select(.tag=="ss-in") | .listen_port // empty' "$CONFIG_PATH" | head -n1)
+        SS_PSK=$(jq -r '.inbounds[] | select(.tag=="ss-in") | .password // empty' "$CONFIG_PATH" | head -n1)
+        SS_METHOD=$(jq -r '.inbounds[] | select(.tag=="ss-in") | .method // empty' "$CONFIG_PATH" | head -n1)
     fi
     
     if [ "${ENABLE_HY2:-false}" = "true" ]; then
-        HY2_PORT=$(jq -r '.inbounds[] | select(.type=="hysteria2") | .listen_port // empty' "$CONFIG_PATH" | head -n1)
-        HY2_PSK=$(jq -r '.inbounds[] | select(.type=="hysteria2") | .users[0].password // empty' "$CONFIG_PATH" | head -n1)
+        HY2_PORT=$(jq -r '.inbounds[] | select(.tag=="hy2-in") | .listen_port // empty' "$CONFIG_PATH" | head -n1)
+        HY2_PSK=$(jq -r '.inbounds[] | select(.tag=="hy2-in") | .users[0].password // empty' "$CONFIG_PATH" | head -n1)
     fi
     
     if [ "${ENABLE_TUIC:-false}" = "true" ]; then
-        TUIC_PORT=$(jq -r '.inbounds[] | select(.type=="tuic") | .listen_port // empty' "$CONFIG_PATH" | head -n1)
-        TUIC_UUID=$(jq -r '.inbounds[] | select(.type=="tuic") | .users[0].uuid // empty' "$CONFIG_PATH" | head -n1)
-        TUIC_PSK=$(jq -r '.inbounds[] | select(.type=="tuic") | .users[0].password // empty' "$CONFIG_PATH" | head -n1)
+        TUIC_PORT=$(jq -r '.inbounds[] | select(.tag=="tuic-in") | .listen_port // empty' "$CONFIG_PATH" | head -n1)
+        TUIC_UUID=$(jq -r '.inbounds[] | select(.tag=="tuic-in") | .users[0].uuid // empty' "$CONFIG_PATH" | head -n1)
+        TUIC_PSK=$(jq -r '.inbounds[] | select(.tag=="tuic-in") | .users[0].password // empty' "$CONFIG_PATH" | head -n1)
     fi
     
     if [ "${ENABLE_REALITY:-false}" = "true" ]; then
-        REALITY_PORT=$(jq -r '.inbounds[] | select(.type=="vless") | .listen_port // empty' "$CONFIG_PATH" | head -n1)
-        REALITY_UUID=$(jq -r '.inbounds[] | select(.type=="vless") | .users[0].uuid // empty' "$CONFIG_PATH" | head -n1)
-        REALITY_PK=$(jq -r '.inbounds[] | select(.type=="vless") | .tls.reality.private_key // empty' "$CONFIG_PATH" | head -n1)
-        REALITY_SID=$(jq -r '.inbounds[] | select(.type=="vless") | .tls.reality.short_id[0] // empty' "$CONFIG_PATH" | head -n1)
+        REALITY_PORT=$(jq -r '.inbounds[] | select(.tag=="vless-in") | .listen_port // empty' "$CONFIG_PATH" | head -n1)
+        REALITY_UUID=$(jq -r '.inbounds[] | select(.tag=="vless-in") | .users[0].uuid // empty' "$CONFIG_PATH" | head -n1)
+        REALITY_PK=$(jq -r '.inbounds[] | select(.tag=="vless-in") | .tls.reality.private_key // empty' "$CONFIG_PATH" | head -n1)
+        REALITY_SID=$(jq -r '.inbounds[] | select(.tag=="vless-in") | .tls.reality.short_id[0] // empty' "$CONFIG_PATH" | head -n1)
         [ -f /etc/sing-box/.reality_pub ] && REALITY_PUB=$(cat /etc/sing-box/.reality_pub)
     fi
 }
@@ -1214,22 +1298,22 @@ action_view_config() {
 
 # 编辑配置
 action_edit_config() {
-    if [ ! -f "$CONFIG_PATH" ]; then
-        err "配置文件不存在: $CONFIG_PATH"
+    local candidate
+    [ -f "$CONFIG_PATH" ] || { err "配置文件不存在: $CONFIG_PATH"; return 1; }
+    candidate=$(mktemp "${CONFIG_PATH}.edit.XXXXXX") || return 1
+    cp -p "$CONFIG_PATH" "$candidate" || { rm -f "$candidate"; return 1; }
+    if ! "${EDITOR:-nano}" "$candidate"; then
+        rm -f "$candidate"
+        warn "编辑已取消"
         return 1
     fi
-    
-    ${EDITOR:-nano} "$CONFIG_PATH" 2>/dev/null || ${EDITOR:-vi} "$CONFIG_PATH"
-    
-    if command -v sing-box >/dev/null 2>&1; then
-        if sing-box check -c "$CONFIG_PATH" >/dev/null 2>&1; then
-            info "配置校验通过,已重启服务"
-            service_restart || warn "重启失败"
-            generate_uris || true
-        else
-            warn "配置校验失败,服务未重启"
-        fi
+    if ! apply_config < "$candidate"; then
+        rm -f "$candidate"
+        return 1
     fi
+    rm -f "$candidate"
+    info "配置已更新，服务已重启"
+    generate_uris || true
 }
 
 # 重置SS端口
@@ -1244,18 +1328,11 @@ action_reset_ss() {
     read -p "输入新的 SS 端口(回车保持 $SS_PORT): " new_port
     new_port="${new_port:-$SS_PORT}"
     
-    info "正在停止服务..."
-    service_stop || warn "停止服务失败"
-    
-    cp "$CONFIG_PATH" "${CONFIG_PATH}.bak"
-    
     jq --argjson port "$new_port" '
-    .inbounds |= map(if .type=="shadowsocks" then .listen_port = $port else . end)
-    ' "$CONFIG_PATH" > "${CONFIG_PATH}.tmp" && mv "${CONFIG_PATH}.tmp" "$CONFIG_PATH"
+    .inbounds |= map(if .tag=="ss-in" then .listen_port = $port else . end)
+    ' "$CONFIG_PATH" | apply_config || return 1
     
     info "已启动服务并更新 SS 端口: $new_port"
-    service_start || warn "启动服务失败"
-    sleep 1
     generate_uris || warn "生成 URI 失败"
 }
 
@@ -1271,18 +1348,11 @@ action_reset_hy2() {
     read -p "输入新的 HY2 端口(回车保持 $HY2_PORT): " new_port
     new_port="${new_port:-$HY2_PORT}"
     
-    info "正在停止服务..."
-    service_stop || warn "停止服务失败"
-    
-    cp "$CONFIG_PATH" "${CONFIG_PATH}.bak"
-    
     jq --argjson port "$new_port" '
-    .inbounds |= map(if .type=="hysteria2" then .listen_port = $port else . end)
-    ' "$CONFIG_PATH" > "${CONFIG_PATH}.tmp" && mv "${CONFIG_PATH}.tmp" "$CONFIG_PATH"
+    .inbounds |= map(if .tag=="hy2-in" then .listen_port = $port else . end)
+    ' "$CONFIG_PATH" | apply_config || return 1
     
     info "已启动服务并更新 HY2 端口: $new_port"
-    service_start || warn "启动服务失败"
-    sleep 1
     generate_uris || warn "生成 URI 失败"
 }
 
@@ -1298,18 +1368,11 @@ action_reset_tuic() {
     read -p "输入新的 TUIC 端口(回车保持 $TUIC_PORT): " new_port
     new_port="${new_port:-$TUIC_PORT}"
     
-    info "正在停止服务..."
-    service_stop || warn "停止服务失败"
-    
-    cp "$CONFIG_PATH" "${CONFIG_PATH}.bak"
-    
     jq --argjson port "$new_port" '
-    .inbounds |= map(if .type=="tuic" then .listen_port = $port else . end)
-    ' "$CONFIG_PATH" > "${CONFIG_PATH}.tmp" && mv "${CONFIG_PATH}.tmp" "$CONFIG_PATH"
+    .inbounds |= map(if .tag=="tuic-in" then .listen_port = $port else . end)
+    ' "$CONFIG_PATH" | apply_config || return 1
     
     info "已启动服务并更新 TUIC 端口: $new_port"
-    service_start || warn "启动服务失败"
-    sleep 1
     generate_uris || warn "生成 URI 失败"
 }
 
@@ -1325,36 +1388,48 @@ action_reset_reality() {
     read -p "输入新的 Reality 端口(回车保持 $REALITY_PORT): " new_port
     new_port="${new_port:-$REALITY_PORT}"
     
-    info "正在停止服务..."
-    service_stop || warn "停止服务失败"
-    
-    cp "$CONFIG_PATH" "${CONFIG_PATH}.bak"
-    
     jq --argjson port "$new_port" '
-    .inbounds |= map(if .type=="vless" then .listen_port = $port else . end)
-    ' "$CONFIG_PATH" > "${CONFIG_PATH}.tmp" && mv "${CONFIG_PATH}.tmp" "$CONFIG_PATH"
+    .inbounds |= map(if .tag=="vless-in" then .listen_port = $port else . end)
+    ' "$CONFIG_PATH" | apply_config || return 1
     
     info "已启动服务并更新 Reality 端口: $new_port"
-    service_start || warn "启动服务失败"
-    sleep 1
     generate_uris || warn "生成 URI 失败"
 }
 
 # 更新sing-box
 action_update() {
-    info "开始更新 sing-box..."
+    local version backup
+    read -r -p "指定稳定版版本号（留空安装最新稳定版，例如 1.14.6）: " version || return 1
+    if [[ -n "$version" && ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        err "请输入不带 v 的稳定版版本号"
+        return 1
+    fi
+    if [ "$OS" = "alpine" ] && [ -n "$version" ]; then
+        err "Alpine 使用 APK 仓库，暂不支持指定版本"
+        return 1
+    fi
+    if ! sing-box check -c "$CONFIG_PATH"; then
+        err "现有配置不合法，请先修复或迁移配置"
+        return 1
+    fi
+    backup=$(mktemp "${CONFIG_PATH}.before-update.XXXXXX") || return 1
+    cp -p "$CONFIG_PATH" "$backup" || return 1
+    chmod 600 "$backup"
+    info "配置已备份: $backup"
+    warn "包管理器可能自动重启服务；跨大版本更新前请确认官方迁移文档"
     if [ "$OS" = "alpine" ]; then
-        apk update && apk upgrade sing-box || bash <(curl -fsSL https://sing-box.app/install.sh)
+        apk update && apk upgrade --repository=https://dl-cdn.alpinelinux.org/alpine/edge/community sing-box || return 1
+    elif [ -n "$version" ]; then
+        curl -fsSL https://sing-box.app/install.sh | sh -s -- --version "$version" || return 1
     else
-        bash <(curl -fsSL https://sing-box.app/install.sh)
+        curl -fsSL https://sing-box.app/install.sh | sh || return 1
     fi
-    
-    info "更新完成,已重启服务..."
-    if command -v sing-box >/dev/null 2>&1; then
-        NEW_VER=$(sing-box version 2>/dev/null | head -n1)
-        info "当前版本: $NEW_VER"
-        service_restart || warn "重启失败"
+    if ! sing-box check -c "$CONFIG_PATH"; then
+        err "新版本配置校验失败；未主动重启，请迁移配置或手动恢复旧内核"
+        return 1
     fi
+    service_restart || { err "重启失败，请检查日志"; return 1; }
+    sing-box version
 }
 
 # 卸载
@@ -1436,6 +1511,7 @@ create_relay_inbound() {
             echo ""
             read -p "请输入 Reality 的 SNI(留空默认 addons.mozilla.org): " RELAY_SNI
             RELAY_SNI="$(echo "${RELAY_SNI:-addons.mozilla.org}" | tr -d '[:space:]')"
+            [[ "$RELAY_SNI" =~ ^[A-Za-z0-9.-]+$ ]] || { err "SNI 格式无效"; return 1; }
 
             info "生成 Reality 密钥对..."
             RELAY_KEYS=$(sing-box generate reality-keypair 2>&1) || {
@@ -1445,7 +1521,11 @@ create_relay_inbound() {
 
             RELAY_PRIVATE_KEY=$(echo "$RELAY_KEYS" | grep "PrivateKey" | awk '{print $NF}' | tr -d '\r')
             RELAY_PUBLIC_KEY=$(echo "$RELAY_KEYS" | grep "PublicKey" | awk '{print $NF}' | tr -d '\r')
-            RELAY_SHORT_ID=$(sing-box generate rand 8 --hex 2>/dev/null || echo "0123456789abcdef")
+            RELAY_SHORT_ID=$(sing-box generate rand 8 --hex) || return 1
+            if [[ -z "$RELAY_PRIVATE_KEY" || -z "$RELAY_PUBLIC_KEY" || ! "$RELAY_SHORT_ID" =~ ^[0-9a-fA-F]{16}$ ]]; then
+                err "Reality 密钥或 ShortID 生成失败"
+                return 1
+            fi
 
             info "线路机 Reality 入站端口: $RELAY_PORT"
             info "线路机 Reality UUID: $RELAY_UUID"
@@ -1531,7 +1611,9 @@ if [[ "$KEEP_DIRECT" =~ ^[Yy]$ ]]; then
         --arg relay_sni "$RELAY_SNI" \
         --arg relay_private_key "$RELAY_PRIVATE_KEY" \
         --arg relay_short_id "$RELAY_SHORT_ID" '
-        .outbounds = (
+        .dns = (.dns // {"servers":[{"type":"local","tag":"local-dns"}],"final":"local-dns"})
+        | .route.default_domain_resolver = (.route.default_domain_resolver // .dns.final // .dns.servers[0].tag)
+        | .outbounds = (
           [.outbounds[] | select(.tag != $landing_tag)]
           + [{
               "type": "shadowsocks",
@@ -1576,7 +1658,7 @@ if [[ "$KEEP_DIRECT" =~ ^[Yy]$ ]]; then
               "outbound": $landing_tag
           }]
         )
-        ' "$CONFIG_PATH" > "${CONFIG_PATH}.tmp" && mv "${CONFIG_PATH}.tmp" "$CONFIG_PATH"
+        ' "$CONFIG_PATH" | apply_config || return 1
 
         info "新增线路机入站: $RELAY_TAG"
         info "新增落地机出站: $LANDING_TAG"
@@ -1592,7 +1674,8 @@ if [[ "$KEEP_DIRECT" =~ ^[Yy]$ ]]; then
       --argjson port "$LANDING_PORT" \
       --arg method "$LANDING_METHOD" \
       --arg password "$LANDING_PASSWORD" '
-      . as $root
+      .dns = (.dns // {"servers":[{"type":"local","tag":"local-dns"}],"final":"local-dns"})
+      | . as $root
       | ($root.inbounds | map(.tag)) as $in_tags
       | .outbounds = (
           [.outbounds[] | select(.tag != "landing-out")]
@@ -1610,15 +1693,15 @@ if [[ "$KEEP_DIRECT" =~ ^[Yy]$ ]]; then
               "inbound": $in_tags,
               "outbound": "landing-out"
           }],
-          "final": "landing-out"
+          "final": "landing-out",
+          "default_domain_resolver": ($root.route.default_domain_resolver // $root.dns.final // $root.dns.servers[0].tag)
       }
-      ' "$CONFIG_PATH" > "${CONFIG_PATH}.tmp" && mv "${CONFIG_PATH}.tmp" "$CONFIG_PATH"
+      ' "$CONFIG_PATH" | apply_config || return 1
 fi
 
 if sing-box check -c "$CONFIG_PATH" >/dev/null 2>&1; then
     info "出站配置校验通过"
 
-    service_restart || warn "重启服务失败"
 
     if [[ "$KEEP_DIRECT" =~ ^[Yy]$ ]]; then
         info "已保留原有直连节点"
@@ -1796,11 +1879,10 @@ action_delete_outbound() {
         else
           .
         end
-    ' "$CONFIG_PATH" > "${CONFIG_PATH}.tmp" && mv "${CONFIG_PATH}.tmp" "$CONFIG_PATH"
+    ' "$CONFIG_PATH" | apply_config || return 1
 
     if sing-box check -c "$CONFIG_PATH" >/dev/null 2>&1; then
         info "配置校验通过，正在重启服务"
-        service_restart || warn "重启服务失败"
         if [[ "$tag" =~ ^landing-out-([0-9]+)$ ]] && [ -f /etc/sing-box/relay_uri.txt ]; then
             sed -i.bak "/relay-reality-${BASH_REMATCH[1]}/d" /etc/sing-box/relay_uri.txt
         fi
@@ -1826,10 +1908,10 @@ action_route_manage() {
 
         case "$route_opt" in
             1)
-                action_modify_outbound
+                action_modify_outbound || warn "操作未完成"
                 ;;
             2)
-                action_delete_outbound
+                action_delete_outbound || warn "操作未完成"
                 ;;
             0)
                 return 0
@@ -1860,11 +1942,6 @@ action_generate_relay() {
             
             info "SS 端口: $SS_PORT | 密码已自动生成"
             
-            info "正在停止服务..."
-            service_stop || warn "停止服务失败"
-            
-            cp "$CONFIG_PATH" "${CONFIG_PATH}.bak"
-            
             # 添加 SS inbound
             jq --argjson port "$SS_PORT" --arg psk "$SS_PSK" '
             .inbounds += [{
@@ -1875,7 +1952,7 @@ action_generate_relay() {
               "password": $psk,
               "tag": "ss-in"
             }]
-            ' "$CONFIG_PATH" > "${CONFIG_PATH}.tmp" && mv "${CONFIG_PATH}.tmp" "$CONFIG_PATH"
+            ' "$CONFIG_PATH" | apply_config || return 1
             
             # 更新缓存和协议标记
             sed -i 's/ENABLE_SS=false/ENABLE_SS=true/' "$CACHE_FILE" 2>/dev/null || echo "ENABLE_SS=true" >> "$CACHE_FILE"
@@ -1895,8 +1972,6 @@ action_generate_relay() {
             ENABLE_SS=true
             
             info "SS 已部署 - 端口: $SS_PORT"
-            service_start || warn "启动服务失败"
-            sleep 1
             
             # 重新读取配置
             read_config
@@ -1914,13 +1989,14 @@ action_generate_relay() {
     fi
 
     PUBLIC_IP="$INBOUND_IP"
-    RELAY_SCRIPT="/tmp/relay-install.sh"
+    RELAY_SCRIPT=$(mktemp /tmp/relay-install.XXXXXX.sh) || return 1
     
     info "正在生成线路机脚本: $RELAY_SCRIPT"
     
     cat > "$RELAY_SCRIPT" <<'RELAY_EOF'
 #!/usr/bin/env bash
 set -euo pipefail
+umask 077
 
 info() { echo -e "\033[1;34m[INFO]\033[0m $*"; }
 err()  { echo -e "\033[1;31m[ERR]\033[0m $*" >&2; }
@@ -1947,32 +2023,37 @@ esac
 
 info "安装 sing-box..."
 case "$OS" in
-    alpine) apk add --repository=http://dl-cdn.alpinelinux.org/alpine/edge/community sing-box ;;
-    *) bash <(curl -fsSL https://sing-box.app/install.sh) ;;
+    alpine) apk add --repository=https://dl-cdn.alpinelinux.org/alpine/edge/community sing-box ;;
+    *) curl -fsSL https://sing-box.app/install.sh | sh ;;
 esac
 
-UUID=$(cat /proc/sys/kernel/random/uuid 2>/dev/null || echo "00000000-0000-0000-0000-000000000000")
+UUID=$(cat /proc/sys/kernel/random/uuid)
 
 info "生成 Reality 密钥对"
-REALITY_KEYS=$(sing-box generate reality-keypair 2>/dev/null || echo "")
+REALITY_KEYS=$(sing-box generate reality-keypair)
 REALITY_PK=$(echo "$REALITY_KEYS" | grep "PrivateKey" | awk '{print $NF}' | tr -d '\r' || echo "")
 REALITY_PUB=$(echo "$REALITY_KEYS" | grep "PublicKey" | awk '{print $NF}' | tr -d '\r' || echo "")
-REALITY_SID=$(sing-box generate rand 8 --hex 2>/dev/null || echo "0123456789abcdef")
+REALITY_SID=$(sing-box generate rand 8 --hex)
+if [[ -z "$REALITY_PK" || -z "$REALITY_PUB" || ! "$REALITY_SID" =~ ^[0-9a-fA-F]{16}$ ]]; then
+    err "Reality 密钥或 ShortID 生成失败"
+    exit 1
+fi
 
 read -p "请输入线路机监听端口(留空随机 20000-65000): " USER_PORT
 LISTEN_PORT="${USER_PORT:-$(shuf -i 20000-65000 -n 1 2>/dev/null || echo 20443)}"
 
 mkdir -p /etc/sing-box
 
-cat > /etc/sing-box/config.json <<EOF
+candidate=$(mktemp /etc/sing-box/config.json.candidate.XXXXXX)
+cat > "$candidate" <<EOF
 {
   "log": { "level": "info", "timestamp": true },
+  "dns": {"servers": [{"type": "local", "tag": "local-dns"}], "final": "local-dns"},
   "inbounds": [
     {
       "type": "vless",
       "listen": "::",
       "listen_port": $LISTEN_PORT,
-      "sniff": true,
       "users": [{ "uuid": "$UUID", "flow": "xtls-rprx-vision" }],
       "tls": {
         "enabled": true,
@@ -1998,9 +2079,26 @@ cat > /etc/sing-box/config.json <<EOF
     },
     { "type": "direct", "tag": "direct-out" }
   ],
-  "route": { "rules": [{ "inbound": "vless-in", "outbound": "relay-out" }] }
+  "route": {
+    "default_domain_resolver": "local-dns",
+    "rules": [
+      {"inbound": "vless-in", "action": "sniff"},
+      {"inbound": "vless-in", "action": "route", "outbound": "relay-out"}
+    ],
+    "final": "relay-out"
+  }
 }
 EOF
+
+if ! sing-box check -c "$candidate"; then
+    rm -f "$candidate"
+    err "配置校验失败，未覆盖原配置"
+    exit 1
+fi
+if [ -f /etc/sing-box/config.json ]; then
+    cp -p /etc/sing-box/config.json "/etc/sing-box/config.json.bak.$(date +%s)"
+fi
+mv "$candidate" /etc/sing-box/config.json
 
 if [ "$OS" = "alpine" ]; then
     cat > /etc/init.d/sing-box <<'SVC'
@@ -2159,7 +2257,8 @@ MENU2
 # 主循环
 while true; do
     show_menu
-    read -p "请输入选项: " opt
+    read -r -p "请输入选项: " opt || exit 0
+    [[ "$opt" =~ ^[0-9]+$ ]] || { warn "无效选项"; continue; }
     
     # 处理退出
     if [ "$opt" = "0" ]; then
@@ -2168,25 +2267,25 @@ while true; do
     
     # 处理固定选项
     case "$opt" in
-        1) action_view_uri ;;
+        1) action_view_uri || warn "操作未完成" ;;
         2) action_view_config ;;
-        3) action_edit_config ;;
+        3) action_edit_config || warn "操作未完成" ;;
         *)
             # 处理动态选项
             action="${MENU_MAP[$opt]:-}"
             case "$action" in
-                reset_ss) action_reset_ss ;;
-                reset_hy2) action_reset_hy2 ;;
-                reset_tuic) action_reset_tuic ;;
-                reset_reality) action_reset_reality ;;
+                reset_ss) action_reset_ss || warn "操作未完成" ;;
+                reset_hy2) action_reset_hy2 || warn "操作未完成" ;;
+                reset_tuic) action_reset_tuic || warn "操作未完成" ;;
+                reset_reality) action_reset_reality || warn "操作未完成" ;;
                 start) service_start && info "已启动" ;;
                 stop) service_stop && info "已停止" ;;
                 restart) service_restart && info "已重启" ;;
                 status) service_status ;;
-                update) action_update ;;
-                route_manage) action_route_manage ;;
-                modify_outbound) action_modify_outbound ;;
-                relay) action_generate_relay ;;
+                update) action_update || warn "操作未完成" ;;
+                route_manage) action_route_manage || warn "操作未完成" ;;
+                modify_outbound) action_modify_outbound || warn "操作未完成" ;;
+                relay) action_generate_relay || warn "操作未完成" ;;
                 uninstall) action_uninstall; exit 0 ;;
                 *) warn "无效选项: $opt" ;;
             esac
