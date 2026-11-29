@@ -1,2201 +1,901 @@
 #!/usr/bin/env bash
+# singbox-sh V2.0 review candidate — ErrorCode36459
+# Single-file Bash entry point; Python 3 standard library handles JSON and transactions.
 set -euo pipefail
-
-# -----------------------
-# 彩色输出函数
-info() { echo -e "\033[1;34m[INFO]\033[0m $*"; }
-warn() { echo -e "\033[1;33m[WARN]\033[0m $*"; }
-err()  { echo -e "\033[1;31m[ERR]\033[0m $*" >&2; }
-
-# -----------------------
-# 检测系统类型
-detect_os() {
-    if [ -f /etc/os-release ]; then
-        . /etc/os-release
-        OS_ID="${ID:-}"
-        OS_ID_LIKE="${ID_LIKE:-}"
-    else
-        OS_ID=""
-        OS_ID_LIKE=""
-    fi
-
-    if echo "$OS_ID $OS_ID_LIKE" | grep -qi "alpine"; then
-        OS="alpine"
-    elif echo "$OS_ID $OS_ID_LIKE" | grep -Ei "debian|ubuntu" >/dev/null; then
-        OS="debian"
-    elif echo "$OS_ID $OS_ID_LIKE" | grep -Ei "centos|rhel|fedora" >/dev/null; then
-        OS="redhat"
-    else
-        OS="unknown"
-    fi
-}
-
-show_banner() {
-    echo
-    echo "=============================================="
-    echo "        Sing-box 多协议一键部署脚本"
-    echo "=============================================="
-    echo
-}
-
-select_install_mode() {
-    echo "1) 生成落地机脚本"
-    echo "2) 生成线路机脚本"
-    echo "0) 退出"
-    echo ""
-    read -p "请输入选项: " INSTALL_MODE
-
-    case "$INSTALL_MODE" in
-        1)
-            INSTALL_MODE="server"
-            info "已选择：生成落地机脚本"
-            ;;
-        2)
-            INSTALL_MODE="relay"
-            info "已选择：生成线路机脚本"
-            ;;
-        0)
-            info "已退出"
-            exit 0
-            ;;
-        *)
-            err "无效选项"
-            exit 1
-            ;;
-    esac
-}
-
-show_banner
-select_install_mode
-
-detect_os
-info "检测到系统: $OS (${OS_ID:-unknown})"
-
-# -----------------------
-# 检查 root 权限
-check_root() {
-    if [ "$(id -u)" != "0" ]; then
-        err "此脚本需要 root 权限"
-        err "请使用: sudo bash -c \"\$(curl -fsSL ...)\" 或切换到 root 用户"
-        exit 1
-    fi
-}
-
-check_root
-
-# -----------------------
-# 安装依赖
-install_deps() {
-    info "安装系统依赖..."
-    
-    case "$OS" in
-        alpine)
-            apk update || { err "apk update 失败"; exit 1; }
-            apk add --no-cache bash curl ca-certificates openssl openrc jq || {
-                err "依赖安装失败"
-                exit 1
-            }
-            ;;
-        debian)
-            export DEBIAN_FRONTEND=noninteractive
-            apt-get update -y || { err "apt update 失败"; exit 1; }
-            apt-get install -y curl ca-certificates openssl jq || {
-                err "依赖安装失败"
-                exit 1
-            }
-            ;;
-        redhat)
-            yum install -y curl ca-certificates openssl jq || {
-                err "依赖安装失败"
-                exit 1
-            }
-            ;;
-        *)
-            warn "未识别的系统类型,尝试继续..."
-            ;;
-    esac
-    
-    info "依赖安装完成"
-}
-
-install_deps
-
-# -----------------------
-# 工具函数
-# 生成随机端口
-rand_port() {
-    local port
-    port=$(shuf -i 10000-60000 -n 1 2>/dev/null) || port=$((RANDOM % 50001 + 10000))
-    echo "$port"
-}
-
-# 生成随机密码
-rand_pass() {
-    local pass
-    pass=$(openssl rand -base64 16 2>/dev/null | tr -d '\n\r') || pass=$(head -c 16 /dev/urandom | base64 2>/dev/null | tr -d '\n\r')
-    echo "$pass"
-}
-
-# 生成UUID
-rand_uuid() {
-    local uuid
-    if [ -f /proc/sys/kernel/random/uuid ]; then
-        uuid=$(cat /proc/sys/kernel/random/uuid)
-    else
-        uuid=$(openssl rand -hex 16 | sed 's/\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)/\1\2\3\4-\5\6-\7\8-\9\10-\11\12\13\14\15\16/')
-    fi
-    echo "$uuid"
-}
-
-# -----------------------
-# 配置节点名称后缀
-echo "请输入节点名称(留空则默认议名):"
-read -r user_name
-if [[ -n "$user_name" ]]; then
-    suffix="-${user_name}"
-    echo "$suffix" > /root/node_names.txt
-else
-    suffix=""
+umask 077
+if [[ ${1:-} != --self-test && ${1:-} != --help && ${EUID} -ne 0 ]]; then
+    echo '请以 root 运行。' >&2; exit 1
 fi
-
-# -----------------------
-# 选择要部署的协议
-select_protocols() {
-    info "=== 选择要部署的协议 ==="
-    echo "1) Shadowsocks (SS)"
-    echo "2) Hysteria2 (HY2)"
-    echo "3) TUIC"
-    echo "4) VLESS Reality"
-    echo ""
-    echo "请输入要部署的协议编号(多个用空格分隔,如: 1 2 4):"
-    read -r protocol_input
-    
-    # 使用全局变量
-    ENABLE_SS=false
-    ENABLE_HY2=false
-    ENABLE_TUIC=false
-    ENABLE_REALITY=false
-    
-    for num in $protocol_input; do
-        case "$num" in
-            1) ENABLE_SS=true ;;
-            2) ENABLE_HY2=true ;;
-            3) ENABLE_TUIC=true ;;
-            4) ENABLE_REALITY=true ;;
-            *) warn "无效选项: $num" ;;
+if [[ ${1:-} == --help ]]; then
+    printf '%s\n' 'bash install-singbox-sh-v2.0.sh         新部署 / 旧版迁移' 'sb                                    管理面板' 'bash install-singbox-sh-v2.0.sh --self-test  离线自测（不修改系统）'; exit 0
+fi
+if [[ ${1:-} != --self-test ]]; then
+    . /etc/os-release
+    case " ${ID:-} ${ID_LIKE:-} " in
+        *alpine*) FAMILY=alpine;;
+        *debian*|*ubuntu*) FAMILY=debian;;
+        *rhel*|*fedora*|*centos*|*rocky*|*almalinux*) FAMILY=redhat;;
+        *) echo '不支持的发行版' >&2; exit 1;;
+    esac
+    export SB_FAMILY=$FAMILY
+    if ! command -v python3 >/dev/null || ! command -v curl >/dev/null || ! command -v openssl >/dev/null || ! command -v ss >/dev/null; then
+        case "$FAMILY" in
+            alpine) apk add --no-cache python3 curl openssl ca-certificates iproute2;;
+            debian) apt-get update; DEBIAN_FRONTEND=noninteractive apt-get install -y python3 curl openssl ca-certificates iproute2;;
+            redhat) if command -v dnf >/dev/null; then dnf install -y python3 curl openssl ca-certificates iproute; else yum install -y python3 curl openssl ca-certificates iproute; fi;;
         esac
-    done
-    
-    if ! $ENABLE_SS && ! $ENABLE_HY2 && ! $ENABLE_TUIC && ! $ENABLE_REALITY; then
-        err "未选择任何协议,退出安装"
-        exit 1
-    fi
-    
-    # 保存协议选择到文件（确保持久化）
-    mkdir -p /etc/sing-box
-    cat > /etc/sing-box/.protocols <<EOF
-ENABLE_SS=$ENABLE_SS
-ENABLE_HY2=$ENABLE_HY2
-ENABLE_TUIC=$ENABLE_TUIC
-ENABLE_REALITY=$ENABLE_REALITY
-EOF
-    
-    info "已选择协议:"
-    $ENABLE_SS && echo "  - Shadowsocks"
-    $ENABLE_HY2 && echo "  - Hysteria2"
-    $ENABLE_TUIC && echo "  - TUIC"
-    $ENABLE_REALITY && echo "  - VLESS Reality"
-    
-    # 导出为全局变量（确保后续脚本可以访问）
-    export ENABLE_SS
-    export ENABLE_HY2
-    export ENABLE_TUIC
-    export ENABLE_REALITY
-}
-
-# 创建配置目录
-mkdir -p /etc/sing-box
-select_protocols
-
-# -----------------------
-# 选择SS加密方式（新增）
-select_ss_method() {
-    if ! $ENABLE_SS; then
-        SS_METHOD="2022-blake3-aes-128-gcm"
-        return 0
-    fi
-    
-    info "=== 选择 Shadowsocks 加密方式 ==="
-    echo "1) 2022-blake3-aes-128-gcm (推荐)"
-    echo "2) aes-128-gcm"
-    echo ""
-    echo "请输入选择(默认为 1):"
-    read -r ss_method_choice
-    
-    case "${ss_method_choice:-1}" in
-        1) SS_METHOD="2022-blake3-aes-128-gcm" ;;
-        2) SS_METHOD="aes-128-gcm" ;;
-        *) 
-            warn "无效选择，使用默认方式: 2022-blake3-aes-128-gcm"
-            SS_METHOD="2022-blake3-aes-128-gcm"
-            ;;
-    esac
-    
-    info "已选择加密方式: $SS_METHOD"
-    export SS_METHOD
-}
-
-select_ss_method
-
-# -----------------------
-# 在获取公网 IP 之前，询问连接ip和sni配置
-echo ""
-echo "请输入节点连接 IP 或 DDNS域名(留空默认出口IP):"
-read -r CUSTOM_IP
-CUSTOM_IP="$(echo "$CUSTOM_IP" | tr -d '[:space:]')"
-
-# 如果用户选择了 Reality 协议，询问 server_name(SNI)
-REALITY_SNI=""
-if $ENABLE_REALITY; then
-    echo ""
-    echo "请输入 Reality 的 SNI(留空默认 addons.mozilla.org):"
-    read -r REALITY_SNI
-    REALITY_SNI="$(echo "${REALITY_SNI:-addons.mozilla.org}" | tr -d '[:space:]')"
-else
-    # 也设默认，方便后续统一处理（若未选 reality，也写入缓存以便 sb 读取）
-    REALITY_SNI="addons.mozilla.org"
-fi
-
-# 将用户选择写入缓存
-mkdir -p /etc/sing-box
-# preserve existing cache if any (append/overwrite relevant keys)
-# 最简单直接：在后面 create_config 也会写入 .config_cache，先写初始值以便中间步骤可读取
-echo "CUSTOM_IP=$CUSTOM_IP" > /etc/sing-box/.config_cache.tmp || true
-echo "REALITY_SNI=$REALITY_SNI" >> /etc/sing-box/.config_cache.tmp || true
-# 保留其他可能已有的缓存条目（若存在老的 .config_cache），把新临时与旧文件合并（保新值覆盖旧值）
-if [ -f /etc/sing-box/.config_cache ]; then
-    # 将旧文件中不在新文件内的行追加
-    awk 'FNR==NR{a[$1]=1;next} {split($0,k,"="); if(!(k[1] in a)) print $0}' /etc/sing-box/.config_cache.tmp /etc/sing-box/.config_cache >> /etc/sing-box/.config_cache.tmp2 || true
-    mv /etc/sing-box/.config_cache.tmp2 /etc/sing-box/.config_cache.tmp || true
-fi
-mv /etc/sing-box/.config_cache.tmp /etc/sing-box/.config_cache || true
-
-# -----------------------
-# 生成随机端口
-rand_port() {
-    shuf -i 10000-60000 -n 1 2>/dev/null || echo $((RANDOM % 50001 + 10000))
-}
-
-# 生成随机密码
-rand_pass() {
-    openssl rand -base64 16 | tr -d '\n\r' || head -c 16 /dev/urandom | base64 | tr -d '\n\r'
-}
-
-# 生成UUID
-rand_uuid() {
-    cat /proc/sys/kernel/random/uuid
-}
-
-# -----------------------
-# 配置端口和密码
-get_config() {
-    info "开始配置端口和密码..."
-    
-    if $ENABLE_SS; then
-        info "=== 配置 Shadowsocks (SS) ==="
-        if [ -n "${SINGBOX_PORT_SS:-}" ]; then
-            PORT_SS="$SINGBOX_PORT_SS"
-        else
-            read -p "请输入 SS 端口(留空则随机 10000-60000): " USER_PORT_SS
-            PORT_SS="${USER_PORT_SS:-$(rand_port)}"
-        fi
-        PSK_SS=$(rand_pass)
-        info "SS 端口: $PORT_SS"
-        info "SS 加密方式: $SS_METHOD"
-        info "SS 密码已自动生成"
-    fi
-
-    if $ENABLE_HY2; then
-        info "=== 配置 Hysteria2 (HY2) ==="
-        if [ -n "${SINGBOX_PORT_HY2:-}" ]; then
-            PORT_HY2="$SINGBOX_PORT_HY2"
-        else
-            read -p "请输入 HY2 端口(留空则随机 10000-60000): " USER_PORT_HY2
-            PORT_HY2="${USER_PORT_HY2:-$(rand_port)}"
-        fi
-        PSK_HY2=$(rand_pass)
-        info "HY2 端口: $PORT_HY2"
-        info "HY2 密码已自动生成"
-    fi
-
-    if $ENABLE_TUIC; then
-        info "=== 配置 TUIC ==="
-        if [ -n "${SINGBOX_PORT_TUIC:-}" ]; then
-            PORT_TUIC="$SINGBOX_PORT_TUIC"
-        else
-            read -p "请输入 TUIC 端口(留空则随机 10000-60000): " USER_PORT_TUIC
-            PORT_TUIC="${USER_PORT_TUIC:-$(rand_port)}"
-        fi
-        PSK_TUIC=$(rand_pass)
-        UUID_TUIC=$(rand_uuid)
-        info "TUIC 端口: $PORT_TUIC"
-        info "TUIC UUID 和密码已自动生成"
-    fi
-
-    if $ENABLE_REALITY; then
-        info "=== 配置 VLESS Reality ==="
-        if [ -n "${SINGBOX_PORT_REALITY:-}" ]; then
-            PORT_REALITY="$SINGBOX_PORT_REALITY"
-        else
-            read -p "请输入 VLESS Reality 端口(留空则随机 10000-60000): " USER_PORT_REALITY
-            PORT_REALITY="${USER_PORT_REALITY:-$(rand_port)}"
-        fi
-        UUID=$(rand_uuid)
-        info "Reality 端口: $PORT_REALITY"
-        info "Reality UUID 已自动生成"
-    fi
-    
-    info "配置完成，继续安装..."
-}
-
-get_config
-
-# -----------------------
-# 安装 sing-box
-install_singbox() {
-    info "开始安装 sing-box..."
-
-    if command -v sing-box >/dev/null 2>&1; then
-        CURRENT_VERSION=$(sing-box version 2>/dev/null | head -1 || echo "unknown")
-        warn "检测到已安装 sing-box: $CURRENT_VERSION"
-        read -p "是否重新安装?(y/N): " REINSTALL
-        if [[ ! "$REINSTALL" =~ ^[Yy]$ ]]; then
-            info "跳过 sing-box 安装"
-            return 0
-        fi
-    fi
-
-    case "$OS" in
-        alpine)
-            info "使用 Edge 仓库安装 sing-box"
-            apk update || { err "apk update 失败"; exit 1; }
-            apk add --repository=http://dl-cdn.alpinelinux.org/alpine/edge/community sing-box || {
-                err "sing-box 安装失败"
-                exit 1
-            }
-            ;;
-        debian|redhat)
-            bash <(curl -fsSL https://sing-box.app/install.sh) || {
-                err "sing-box 安装失败"
-                exit 1
-            }
-            ;;
-        *)
-            err "未支持的系统,无法安装 sing-box"
-            exit 1
-            ;;
-    esac
-
-    if ! command -v sing-box >/dev/null 2>&1; then
-        err "sing-box 安装后未找到可执行文件"
-        exit 1
-    fi
-
-    INSTALLED_VERSION=$(sing-box version 2>/dev/null | head -1 || echo "unknown")
-    info "sing-box 安装成功: $INSTALLED_VERSION"
-}
-
-install_singbox
-
-# -----------------------
-# 生成 Reality 密钥对（必须在 sing-box 安装之后）
-generate_reality_keys() {
-    if ! $ENABLE_REALITY; then
-        info "跳过 Reality 密钥生成（未选择 Reality 协议）"
-        return 0
-    fi
-    
-    info "生成 Reality 密钥对..."
-    
-    if ! command -v sing-box >/dev/null 2>&1; then
-        err "sing-box 未安装，无法生成 Reality 密钥"
-        exit 1
-    fi
-    
-    REALITY_KEYS=$(sing-box generate reality-keypair 2>&1) || {
-        err "生成 Reality 密钥失败"
-        exit 1
-    }
-    
-    REALITY_PK=$(echo "$REALITY_KEYS" | grep "PrivateKey" | awk '{print $NF}' | tr -d '\r')
-    REALITY_PUB=$(echo "$REALITY_KEYS" | grep "PublicKey" | awk '{print $NF}' | tr -d '\r')
-    REALITY_SID=$(sing-box generate rand 8 --hex 2>&1) || {
-        err "生成 Reality ShortID 失败"
-        exit 1
-    }
-    
-    if [ -z "$REALITY_PK" ] || [ -z "$REALITY_PUB" ] || [ -z "$REALITY_SID" ]; then
-        err "Reality 密钥生成结果为空"
-        exit 1
-    fi
-    
-    mkdir -p /etc/sing-box
-    echo -n "$REALITY_PUB" > /etc/sing-box/.reality_pub
-    echo -n "$REALITY_SID" > /etc/sing-box/.reality_sid
-    
-    info "Reality 密钥已生成"
-}
-
-generate_reality_keys
-
-# -----------------------
-# 生成 HY2/TUIC 自签证书(仅在需要时)
-generate_cert() {
-    if ! $ENABLE_HY2 && ! $ENABLE_TUIC; then
-        info "跳过证书生成(未选择 HY2 或 TUIC)"
-        return 0
-    fi
-    
-    info "生成 HY2/TUIC 自签证书..."
-    mkdir -p /etc/sing-box/certs
-    
-    if [ ! -f /etc/sing-box/certs/fullchain.pem ] || [ ! -f /etc/sing-box/certs/privkey.pem ]; then
-        openssl req -x509 -newkey rsa:2048 -nodes \
-          -keyout /etc/sing-box/certs/privkey.pem \
-          -out /etc/sing-box/certs/fullchain.pem \
-          -days 3650 \
-          -subj "/CN=www.bing.com" || {
-            err "证书生成失败"
-            exit 1
-        }
-        info "证书已生成"
-    else
-        info "证书已存在"
-    fi
-}
-
-generate_cert
-
-# -----------------------
-# 生成配置文件
-CONFIG_PATH="/etc/sing-box/config.json"
-
-create_config() {
-    info "生成配置文件: $CONFIG_PATH"
-
-    mkdir -p "$(dirname "$CONFIG_PATH")"
-
-    # 构建 inbounds 内容（使用临时文件避免字符串处理问题）
-    local TEMP_INBOUNDS="/tmp/singbox_inbounds_$.json"
-    > "$TEMP_INBOUNDS"
-    
-    local need_comma=false
-    
-    if $ENABLE_SS; then
-        cat >> "$TEMP_INBOUNDS" <<'INBOUND_SS'
-    {
-      "type": "shadowsocks",
-      "listen": "::",
-      "listen_port": PORT_SS_PLACEHOLDER,
-      "method": "METHOD_SS_PLACEHOLDER",
-      "password": "PSK_SS_PLACEHOLDER",
-      "tag": "ss-in"
-    }
-INBOUND_SS
-        sed -i "s|PORT_SS_PLACEHOLDER|$PORT_SS|g" "$TEMP_INBOUNDS"
-        sed -i "s|METHOD_SS_PLACEHOLDER|$SS_METHOD|g" "$TEMP_INBOUNDS"
-        sed -i "s|PSK_SS_PLACEHOLDER|$PSK_SS|g" "$TEMP_INBOUNDS"
-        need_comma=true
-    fi
-    
-    if $ENABLE_HY2; then
-        $need_comma && echo "," >> "$TEMP_INBOUNDS"
-        cat >> "$TEMP_INBOUNDS" <<'INBOUND_HY2'
-    {
-      "type": "hysteria2",
-      "tag": "hy2-in",
-      "listen": "::",
-      "listen_port": PORT_HY2_PLACEHOLDER,
-      "users": [
-        {
-          "password": "PSK_HY2_PLACEHOLDER"
-        }
-      ],
-      "tls": {
-        "enabled": true,
-        "alpn": ["h3"],
-        "certificate_path": "/etc/sing-box/certs/fullchain.pem",
-        "key_path": "/etc/sing-box/certs/privkey.pem"
-      }
-    }
-INBOUND_HY2
-        sed -i "s|PORT_HY2_PLACEHOLDER|$PORT_HY2|g" "$TEMP_INBOUNDS"
-        sed -i "s|PSK_HY2_PLACEHOLDER|$PSK_HY2|g" "$TEMP_INBOUNDS"
-        need_comma=true
-    fi
-    
-    if $ENABLE_TUIC; then
-        $need_comma && echo "," >> "$TEMP_INBOUNDS"
-        cat >> "$TEMP_INBOUNDS" <<'INBOUND_TUIC'
-    {
-      "type": "tuic",
-      "tag": "tuic-in",
-      "listen": "::",
-      "listen_port": PORT_TUIC_PLACEHOLDER,
-      "users": [
-        {
-          "uuid": "UUID_TUIC_PLACEHOLDER",
-          "password": "PSK_TUIC_PLACEHOLDER"
-        }
-      ],
-      "congestion_control": "bbr",
-      "tls": {
-        "enabled": true,
-        "alpn": ["h3"],
-        "certificate_path": "/etc/sing-box/certs/fullchain.pem",
-        "key_path": "/etc/sing-box/certs/privkey.pem"
-      }
-    }
-INBOUND_TUIC
-        sed -i "s|PORT_TUIC_PLACEHOLDER|$PORT_TUIC|g" "$TEMP_INBOUNDS"
-        sed -i "s|UUID_TUIC_PLACEHOLDER|$UUID_TUIC|g" "$TEMP_INBOUNDS"
-        sed -i "s|PSK_TUIC_PLACEHOLDER|$PSK_TUIC|g" "$TEMP_INBOUNDS"
-        need_comma=true
-    fi
-    
-    if $ENABLE_REALITY; then
-        $need_comma && echo "," >> "$TEMP_INBOUNDS"
-        cat >> "$TEMP_INBOUNDS" <<'INBOUND_REALITY'
-    {
-      "type": "vless",
-      "tag": "vless-in",
-      "listen": "::",
-      "listen_port": PORT_REALITY_PLACEHOLDER,
-      "users": [
-        {
-          "uuid": "UUID_REALITY_PLACEHOLDER",
-          "flow": "xtls-rprx-vision"
-        }
-      ],
-      "tls": {
-        "enabled": true,
-        "server_name": "REALITY_SNI_PLACEHOLDER",
-        "reality": {
-          "enabled": true,
-          "handshake": {
-            "server": "REALITY_SNI_PLACEHOLDER",
-            "server_port": 443
-          },
-          "private_key": "REALITY_PK_PLACEHOLDER",
-          "short_id": ["REALITY_SID_PLACEHOLDER"]
-        }
-      }
-    }
-INBOUND_REALITY
-        sed -i "s|PORT_REALITY_PLACEHOLDER|$PORT_REALITY|g" "$TEMP_INBOUNDS"
-        sed -i "s|UUID_REALITY_PLACEHOLDER|$UUID|g" "$TEMP_INBOUNDS"
-        sed -i "s|REALITY_PK_PLACEHOLDER|$REALITY_PK|g" "$TEMP_INBOUNDS"
-        sed -i "s|REALITY_SID_PLACEHOLDER|$REALITY_SID|g" "$TEMP_INBOUNDS"
-        sed -i "s|REALITY_SNI_PLACEHOLDER|$REALITY_SNI|g" "$TEMP_INBOUNDS"
-    fi
-
-    # 生成最终配置
-    cat > "$CONFIG_PATH" <<'CONFIG_HEAD'
-{
-  "log": {
-    "level": "info",
-    "timestamp": true
-  },
-  "inbounds": [
-CONFIG_HEAD
-    
-    cat "$TEMP_INBOUNDS" >> "$CONFIG_PATH"
-    
-    cat >> "$CONFIG_PATH" <<'CONFIG_TAIL'
-  ],
-  "outbounds": [
-    {
-      "type": "direct",
-      "tag": "direct-out"
-    }
-  ]
-}
-CONFIG_TAIL
-
-    rm -f "$TEMP_INBOUNDS"
-
-    sing-box check -c "$CONFIG_PATH" >/dev/null 2>&1 \
-       && info "配置文件验证通过" \
-       || warn "配置文件验证失败,但继续执行"
-
-    # 保存配置缓存（追加/覆盖）
-    cat > /etc/sing-box/.config_cache <<CACHEEOF
-ENABLE_SS=$ENABLE_SS
-ENABLE_HY2=$ENABLE_HY2
-ENABLE_TUIC=$ENABLE_TUIC
-ENABLE_REALITY=$ENABLE_REALITY
-CACHEEOF
-
-    $ENABLE_SS && cat >> /etc/sing-box/.config_cache <<CACHEEOF
-SS_PORT=$PORT_SS
-SS_PSK=$PSK_SS
-SS_METHOD=$SS_METHOD
-CACHEEOF
-
-    $ENABLE_HY2 && cat >> /etc/sing-box/.config_cache <<CACHEEOF
-HY2_PORT=$PORT_HY2
-HY2_PSK=$PSK_HY2
-CACHEEOF
-
-    $ENABLE_TUIC && cat >> /etc/sing-box/.config_cache <<CACHEEOF
-TUIC_PORT=$PORT_TUIC
-TUIC_UUID=$UUID_TUIC
-TUIC_PSK=$PSK_TUIC
-CACHEEOF
-
-    $ENABLE_REALITY && cat >> /etc/sing-box/.config_cache <<CACHEEOF
-REALITY_PORT=$PORT_REALITY
-REALITY_UUID=$UUID
-REALITY_PK=$REALITY_PK
-REALITY_SID=$REALITY_SID
-REALITY_PUB=$REALITY_PUB
-REALITY_SNI=$REALITY_SNI
-CACHEEOF
-
-    # 全局写入 CUSTOM_IP（哪怕为空也写）
-    echo "CUSTOM_IP=$CUSTOM_IP" >> /etc/sing-box/.config_cache
-
-    info "配置缓存已保存到 /etc/sing-box/.config_cache"
-}
-
-# 调用配置生成
-create_config
-
-info "配置生成完成，准备设置服务..."
-
-# -----------------------
-# 设置服务
-setup_service() {
-    info "配置系统服务..."
-    
-    if [ "$OS" = "alpine" ]; then
-        SERVICE_PATH="/etc/init.d/sing-box"
-        
-        cat > "$SERVICE_PATH" <<'OPENRC'
-#!/sbin/openrc-run
-
-name="sing-box"
-description="Sing-box Proxy Server"
-command="/usr/bin/sing-box"
-command_args="run -c /etc/sing-box/config.json"
-pidfile="/run/${RC_SVCNAME}.pid"
-command_background="yes"
-output_log="/var/log/sing-box.log"
-error_log="/var/log/sing-box.err"
-# 自动拉起（程序崩溃、OOM、被 kill 后自动恢复）
-supervisor=supervise-daemon
-supervise_daemon_args="--respawn-max 0 --respawn-delay 5"
-
-depend() {
-    need net
-    after firewall
-}
-
-start_pre() {
-    checkpath --directory --mode 0755 /var/log
-    checkpath --directory --mode 0755 /run
-}
-OPENRC
-        
-        chmod +x "$SERVICE_PATH"
-        rc-update add sing-box default >/dev/null 2>&1 || warn "添加开机自启失败"
-        rc-service sing-box restart || {
-            err "服务启动失败"
-            tail -20 /var/log/sing-box.err 2>/dev/null || tail -20 /var/log/sing-box.log 2>/dev/null || true
-            exit 1
-        }
-        
-        sleep 2
-        if rc-service sing-box status >/dev/null 2>&1; then
-            info "✅ OpenRC 服务已启动"
-        else
-            err "服务状态异常"
-            exit 1
-        fi
-        
-    else
-        SERVICE_PATH="/etc/systemd/system/sing-box.service"
-        
-        cat > "$SERVICE_PATH" <<'SYSTEMD'
-[Unit]
-Description=Sing-box Proxy Server
-Documentation=https://sing-box.sagernet.org
-After=network.target nss-lookup.target
-Wants=network.target
-
-[Service]
-Type=simple
-User=root
-WorkingDirectory=/etc/sing-box
-ExecStart=/usr/bin/sing-box run -c /etc/sing-box/config.json
-ExecReload=/bin/kill -HUP $MAINPID
-Restart=on-failure
-RestartSec=10s
-LimitNOFILE=1048576
-
-[Install]
-WantedBy=multi-user.target
-SYSTEMD
-        
-        systemctl daemon-reload
-        systemctl enable sing-box >/dev/null 2>&1
-        systemctl restart sing-box || {
-            err "服务启动失败"
-            journalctl -u sing-box -n 30 --no-pager
-            exit 1
-        }
-        
-        sleep 2
-        if systemctl is-active sing-box >/dev/null 2>&1; then
-            info "✅ Systemd 服务已启动"
-        else
-            err "服务状态异常"
-            exit 1
-        fi
-    fi
-    
-    info "服务配置完成: $SERVICE_PATH"
-}
-
-setup_service
-
-# -----------------------
-# 线路机模式：添加落地机出站并生成路由
-url_decode() {
-    local data="${1//+/ }"
-    printf '%b' "${data//%/\\x}"
-}
-
-configure_relay_outbound() {
-    if [ "${INSTALL_MODE:-server}" != "relay" ]; then
-        return 0
-    fi
-
-    echo ""
-    info "=== 线路机模式：添加落地机出站 ==="
-    read -p "是否现在添加落地机出站并生成线路机路由？(y/N): " ADD_RELAY_OUT
-
-    if [[ ! "$ADD_RELAY_OUT" =~ ^[Yy]$ ]]; then
-        info "已跳过添加落地机出站"
-        return 0
-    fi
-
-    read -p "请输入落地机链接: " LANDING_LINK
-
-    if [[ ! "$LANDING_LINK" =~ ^ss:// ]]; then
-        err "当前版本先支持 SS 落地机链接"
-        exit 1
-    fi
-
-    local raw link_no_scheme main_part userinfo server_part decoded
-    raw="${LANDING_LINK#ss://}"
-    raw="${raw%%#*}"
-    raw="${raw%%\?*}"
-
-    if [[ "$raw" == *@* ]]; then
-        userinfo="${raw%@*}"
-        server_part="${raw#*@}"
-
-        if [[ "$userinfo" == *%* ]]; then
-            decoded="$(url_decode "$userinfo")"
-        elif [[ "$userinfo" == *:* ]]; then
-            decoded="$userinfo"
-        else
-            decoded="$(echo "$userinfo" | base64 -d 2>/dev/null || true)"
-        fi
-    else
-        err "SS 链接格式不完整，缺少 @host:port"
-        exit 1
-    fi
-
-    LANDING_METHOD="${decoded%%:*}"
-    LANDING_PASSWORD="${decoded#*:}"
-    LANDING_SERVER="${server_part%:*}"
-    LANDING_PORT="${server_part##*:}"
-
-    if [ -z "$LANDING_METHOD" ] || [ -z "$LANDING_PASSWORD" ] || [ -z "$LANDING_SERVER" ] || [ -z "$LANDING_PORT" ]; then
-        err "解析落地机链接失败"
-        exit 1
-    fi
-
-    info "落地机地址: $LANDING_SERVER"
-    info "落地机端口: $LANDING_PORT"
-    info "加密方式: $LANDING_METHOD"
-
-    cp "$CONFIG_PATH" "${CONFIG_PATH}.bak.$(date +%s)"
-
-    jq \
-      --arg server "$LANDING_SERVER" \
-      --argjson port "$LANDING_PORT" \
-      --arg method "$LANDING_METHOD" \
-      --arg password "$LANDING_PASSWORD" '
-      . as $root
-      | ($root.inbounds | map(.tag)) as $in_tags
-      | .outbounds = (
-          [.outbounds[] | select(.tag != "landing-out")]
-          + [
-              {
-                "type": "shadowsocks",
-                "tag": "landing-out",
-                "server": $server,
-                "server_port": $port,
-                "method": $method,
-                "password": $password
-              }
-            ]
-        )
-      | .route = {
-          "rules": [
-            {
-              "inbound": $in_tags,
-              "outbound": "landing-out"
-            }
-          ],
-          "final": "landing-out"
-        }
-      ' "$CONFIG_PATH" > "${CONFIG_PATH}.tmp" && mv "${CONFIG_PATH}.tmp" "$CONFIG_PATH"
-
-    if sing-box check -c "$CONFIG_PATH" >/dev/null 2>&1; then
-        info "线路机配置校验通过"
-
-        if [ "$OS" = "alpine" ]; then
-            rc-service sing-box restart
-        else
-            systemctl restart sing-box
-        fi
-
-        info "线路机模式配置完成：所有入站流量将转发到落地机出站 landing-out"
-    else
-        err "配置校验失败，已保留备份文件，请检查 $CONFIG_PATH"
-        exit 1
-    fi
-}
-
-if [ "$INSTALL_MODE" = "relay" ]; then
-    configure_relay_outbound
-fi
-
-# -----------------------
-# 获取公网 IP
-get_public_ip() {
-    local ip=""
-    for url in \
-        "https://api.ipify.org" \
-        "https://ipinfo.io/ip" \
-        "https://ifconfig.me" \
-        "https://icanhazip.com" \
-        "https://ipecho.net/plain"; do
-        ip=$(curl -s --max-time 5 "$url" 2>/dev/null | tr -d '[:space:]' || true)
-        if [ -n "$ip" ] && [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "$ip"
-            return 0
-        fi
-    done
-    return 1
-}
-
-# 如果用户提供了 CUSTOM_IP，则优先使用；否则自动检测出口 IP
-if [ -n "${CUSTOM_IP:-}" ]; then
-    PUB_IP="$CUSTOM_IP"
-    info "使用用户提供的连接IP或ddns域名 : $PUB_IP"
-else
-    PUB_IP=$(get_public_ip || echo "YOUR_SERVER_IP")
-    if [ "$PUB_IP" = "YOUR_SERVER_IP" ]; then
-        warn "无法获取公网 IP,请手动替换"
-    else
-        info "检测到公网 IP: $PUB_IP"
     fi
 fi
-
-# -----------------------
-# 生成链接(仅生成已选择的协议)
-generate_uris() {
-    local host="$PUB_IP"
-    
-    if $ENABLE_SS; then
-        local ss_userinfo="${SS_METHOD}:${PSK_SS}"
-        ss_encoded=$(printf "%s" "$ss_userinfo" | sed 's/:/%3A/g; s/+/%2B/g; s/\//%2F/g; s/=/%3D/g')
-        ss_b64=$(printf "%s" "$ss_userinfo" | base64 -w0 2>/dev/null || printf "%s" "$ss_userinfo" | base64 | tr -d '\n')
-
-        echo "=== Shadowsocks (SS) ==="
-        echo "ss://${ss_encoded}@${host}:${PORT_SS}#ss${suffix}"
-        echo "ss://${ss_b64}@${host}:${PORT_SS}#ss${suffix}"
-        echo ""
-    fi
-    
-    if $ENABLE_HY2; then
-        hy2_encoded=$(printf "%s" "$PSK_HY2" | sed 's/:/%3A/g; s/+/%2B/g; s/\//%2F/g; s/=/%3D/g')
-        echo "=== Hysteria2 (HY2) ==="
-        echo "hy2://${hy2_encoded}@${host}:${PORT_HY2}/?sni=www.bing.com&alpn=h3&insecure=1#hy2${suffix}"
-        echo ""
-    fi
-
-    if $ENABLE_TUIC; then
-        tuic_encoded=$(printf "%s" "$PSK_TUIC" | sed 's/:/%3A/g; s/+/%2B/g; s/\//%2F/g; s/=/%3D/g')
-        echo "=== TUIC ==="
-        echo "tuic://${UUID_TUIC}:${tuic_encoded}@${host}:${PORT_TUIC}/?congestion_control=bbr&alpn=h3&sni=www.bing.com&insecure=1#tuic${suffix}"
-        echo ""
-    fi
-    
-    if $ENABLE_REALITY; then
-        echo "=== VLESS Reality ==="
-        echo "vless://${UUID}@${host}:${PORT_REALITY}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${REALITY_SNI}&fp=chrome&pbk=${REALITY_PUB}&sid=${REALITY_SID}#reality${suffix}"
-        echo ""
-    fi
-}
-
-# -----------------------
-# 最终输出
-echo ""
-echo "=========================================="
-info "🎉 Sing-box 部署完成!"
-echo "=========================================="
-echo ""
-info "📋 配置信息:"
-$ENABLE_SS && echo "   SS 端口: $PORT_SS | 密码: $PSK_SS | 加密: $SS_METHOD"
-$ENABLE_HY2 && echo "   HY2 端口: $PORT_HY2 | 密码: $PSK_HY2"
-$ENABLE_TUIC && echo "   TUIC 端口: $PORT_TUIC | UUID: $UUID_TUIC | 密码: $PSK_TUIC"
-$ENABLE_REALITY && echo "   Reality 端口: $PORT_REALITY | UUID: $UUID"
-echo "   服务器: $PUB_IP"
-echo "   Reality server_name(SNI): ${REALITY_SNI:-addons.mozilla.org}"
-echo ""
-info "📂 文件位置:"
-echo "   配置: $CONFIG_PATH"
-($ENABLE_HY2 || $ENABLE_TUIC) && echo "   证书: /etc/sing-box/certs/"
-echo "   服务: $SERVICE_PATH"
-echo ""
-info "📜 客户端链接:"
-generate_uris | while IFS= read -r line; do
-    echo "   $line"
-done
-echo ""
-info "🔧 管理命令:"
-if [ "$OS" = "alpine" ]; then
-    echo "   启动: rc-service sing-box start"
-    echo "   停止: rc-service sing-box stop"
-    echo "   重启: rc-service sing-box restart"
-    echo "   状态: rc-service sing-box status"
-    echo "   日志: tail -f /var/log/sing-box.log"
-else
-    echo "   启动: systemctl start sing-box"
-    echo "   停止: systemctl stop sing-box"
-    echo "   重启: systemctl restart sing-box"
-    echo "   状态: systemctl status sing-box"
-    echo "   日志: journalctl -u sing-box -f"
-fi
-echo ""
-echo "=========================================="
-
-# -----------------------
-# 创建 sb 管理脚本
-SB_PATH="/usr/local/bin/sb"
-info "正在创建 sb 管理面板: $SB_PATH"
-
-cat > "$SB_PATH" <<'SB_SCRIPT'
-#!/usr/bin/env bash
-set -euo pipefail
-
-info() { echo -e "\033[1;34m[INFO]\033[0m $*"; }
-warn() { echo -e "\033[1;33m[WARN]\033[0m $*"; }
-err()  { echo -e "\033[1;31m[ERR]\033[0m $*" >&2; }
-
-CONFIG_PATH="/etc/sing-box/config.json"
-CACHE_FILE="/etc/sing-box/.config_cache"
-SERVICE_NAME="sing-box"
-
-# 检测系统
-detect_os() {
-    if [ -f /etc/os-release ]; then
-        . /etc/os-release
-        ID="${ID:-}"
-        ID_LIKE="${ID_LIKE:-}"
-    else
-        ID=""
-        ID_LIKE=""
-    fi
-
-    if echo "$ID $ID_LIKE" | grep -qi "alpine"; then
-        OS="alpine"
-    elif echo "$ID $ID_LIKE" | grep -Ei "debian|ubuntu" >/dev/null; then
-        OS="debian"
-    elif echo "$ID $ID_LIKE" | grep -Ei "centos|rhel|fedora" >/dev/null; then
-        OS="redhat"
-    else
-        OS="unknown"
-    fi
-}
-
-detect_os
-
-# 服务控制
-service_start() {
-    [ "$OS" = "alpine" ] && rc-service "$SERVICE_NAME" start || systemctl start "$SERVICE_NAME"
-}
-service_stop() {
-    [ "$OS" = "alpine" ] && rc-service "$SERVICE_NAME" stop || systemctl stop "$SERVICE_NAME"
-}
-service_restart() {
-    [ "$OS" = "alpine" ] && rc-service "$SERVICE_NAME" restart || systemctl restart "$SERVICE_NAME"
-}
-service_status() {
-    [ "$OS" = "alpine" ] && rc-service "$SERVICE_NAME" status || systemctl status "$SERVICE_NAME" --no-pager
-}
-
-# 生成随机值
-rand_port() { shuf -i 10000-60000 -n 1 2>/dev/null || echo $((RANDOM % 50001 + 10000)); }
-rand_pass() { openssl rand -base64 16 | tr -d '\n\r' || head -c 16 /dev/urandom | base64 | tr -d '\n\r'; }
-rand_uuid() { cat /proc/sys/kernel/random/uuid 2>/dev/null || openssl rand -hex 16 | sed 's/\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)/\1\2\3\4-\5\6-\7\8-\9\10-\11\12\13\14\15\16/'; }
-
-# URL 编码
-url_encode() {
-    printf "%s" "$1" | sed -e 's/%/%25/g' -e 's/:/%3A/g' -e 's/+/%2B/g' -e 's/\//%2F/g' -e 's/=/%3D/g'
-}
-
-# URL 解码
-url_decode() {
-    local data="${1//+/ }"
-    printf '%b' "${data//%/\\x}"
-}
-
-# 读取配置
-read_config() {
-    if [ ! -f "$CONFIG_PATH" ]; then
-        err "未找到配置文件: $CONFIG_PATH"
-        return 1
-    fi
-    
-    # 优先加载 .protocols 文件（确认协议标记）
-    PROTOCOL_FILE="/etc/sing-box/.protocols"
-    if [ -f "$PROTOCOL_FILE" ]; then
-        . "$PROTOCOL_FILE"
-    fi
-    
-    # 加载缓存文件（包含端口密码等详细配置）
-    if [ -f "$CACHE_FILE" ]; then
-        . "$CACHE_FILE"
-    fi
-    
-    # 确保有默认值
-    REALITY_SNI="${REALITY_SNI:-addons.mozilla.org}"
-    CUSTOM_IP="${CUSTOM_IP:-}"
-
-    # 读取各协议配置
-    if [ "${ENABLE_SS:-false}" = "true" ]; then
-        SS_PORT=$(jq -r '.inbounds[] | select(.type=="shadowsocks") | .listen_port // empty' "$CONFIG_PATH" | head -n1)
-        SS_PSK=$(jq -r '.inbounds[] | select(.type=="shadowsocks") | .password // empty' "$CONFIG_PATH" | head -n1)
-        SS_METHOD=$(jq -r '.inbounds[] | select(.type=="shadowsocks") | .method // empty' "$CONFIG_PATH" | head -n1)
-    fi
-    
-    if [ "${ENABLE_HY2:-false}" = "true" ]; then
-        HY2_PORT=$(jq -r '.inbounds[] | select(.type=="hysteria2") | .listen_port // empty' "$CONFIG_PATH" | head -n1)
-        HY2_PSK=$(jq -r '.inbounds[] | select(.type=="hysteria2") | .users[0].password // empty' "$CONFIG_PATH" | head -n1)
-    fi
-    
-    if [ "${ENABLE_TUIC:-false}" = "true" ]; then
-        TUIC_PORT=$(jq -r '.inbounds[] | select(.type=="tuic") | .listen_port // empty' "$CONFIG_PATH" | head -n1)
-        TUIC_UUID=$(jq -r '.inbounds[] | select(.type=="tuic") | .users[0].uuid // empty' "$CONFIG_PATH" | head -n1)
-        TUIC_PSK=$(jq -r '.inbounds[] | select(.type=="tuic") | .users[0].password // empty' "$CONFIG_PATH" | head -n1)
-    fi
-    
-    if [ "${ENABLE_REALITY:-false}" = "true" ]; then
-        REALITY_PORT=$(jq -r '.inbounds[] | select(.type=="vless") | .listen_port // empty' "$CONFIG_PATH" | head -n1)
-        REALITY_UUID=$(jq -r '.inbounds[] | select(.type=="vless") | .users[0].uuid // empty' "$CONFIG_PATH" | head -n1)
-        REALITY_PK=$(jq -r '.inbounds[] | select(.type=="vless") | .tls.reality.private_key // empty' "$CONFIG_PATH" | head -n1)
-        REALITY_SID=$(jq -r '.inbounds[] | select(.type=="vless") | .tls.reality.short_id[0] // empty' "$CONFIG_PATH" | head -n1)
-        [ -f /etc/sing-box/.reality_pub ] && REALITY_PUB=$(cat /etc/sing-box/.reality_pub)
-    fi
-}
-
-# 获取公网IP（原始方法）
-get_public_ip() {
-    local ip=""
-    for url in "https://api.ipify.org" "https://ipinfo.io/ip" "https://ifconfig.me"; do
-        ip=$(curl -s --max-time 5 "$url" 2>/dev/null | tr -d '[:space:]')
-        [ -n "$ip" ] && echo "$ip" && return 0
-    done
-    echo "YOUR_SERVER_IP"
-}
-
-# 生成并保存URI
-generate_uris() {
-    read_config || return 1
-
-    # 优先使用用户自定义入口 IP
-    if [ -n "${CUSTOM_IP:-}" ]; then
-        PUBLIC_IP="$CUSTOM_IP"
-    else
-        PUBLIC_IP=$(get_public_ip)
-    fi
-
-    node_suffix=$(cat /root/node_names.txt 2>/dev/null || echo "")
-    
-    URI_FILE="/etc/sing-box/uris.txt"
-    > "$URI_FILE"
-    
-    if [ "${ENABLE_SS:-false}" = "true" ]; then
-        ss_userinfo="${SS_METHOD}:${SS_PSK}"
-        ss_encoded=$(url_encode "$ss_userinfo")
-        ss_b64=$(printf "%s" "$ss_userinfo" | base64 -w0 2>/dev/null || printf "%s" "$ss_userinfo" | base64 | tr -d '\n')
-        
-        echo "=== Shadowsocks (SS) ===" >> "$URI_FILE"
-        echo "ss://${ss_encoded}@${PUBLIC_IP}:${SS_PORT}#ss${node_suffix}" >> "$URI_FILE"
-        echo "ss://${ss_b64}@${PUBLIC_IP}:${SS_PORT}#ss${node_suffix}" >> "$URI_FILE"
-        echo "" >> "$URI_FILE"
-    fi
-    
-    if [ "${ENABLE_HY2:-false}" = "true" ]; then
-        hy2_encoded=$(url_encode "$HY2_PSK")
-        echo "=== Hysteria2 (HY2) ===" >> "$URI_FILE"
-        echo "hy2://${hy2_encoded}@${PUBLIC_IP}:${HY2_PORT}/?sni=www.bing.com&alpn=h3&insecure=1#hy2${node_suffix}" >> "$URI_FILE"
-        echo "" >> "$URI_FILE"
-    fi
-    
-    if [ "${ENABLE_TUIC:-false}" = "true" ]; then
-        tuic_encoded=$(url_encode "$TUIC_PSK")
-        echo "=== TUIC ===" >> "$URI_FILE"
-        echo "tuic://${TUIC_UUID}:${tuic_encoded}@${PUBLIC_IP}:${TUIC_PORT}/?congestion_control=bbr&alpn=h3&sni=www.bing.com&insecure=1#tuic${node_suffix}" >> "$URI_FILE"
-        echo "" >> "$URI_FILE"
-    fi
-    
-    if [ "${ENABLE_REALITY:-false}" = "true" ]; then
-        REALITY_SNI="${REALITY_SNI:-addons.mozilla.org}"
-        echo "=== VLESS Reality ===" >> "$URI_FILE"
-        echo "vless://${REALITY_UUID}@${PUBLIC_IP}:${REALITY_PORT}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${REALITY_SNI}&fp=chrome&pbk=${REALITY_PUB}&sid=${REALITY_SID}#reality${node_suffix}" >> "$URI_FILE"
-        echo "" >> "$URI_FILE"
-    fi
-    
-    info "URI 已保存到: $URI_FILE"
-}
-
-# 查看URI
-action_view_uri() {
-    info "正在生成并显示 URI..."
-    generate_uris || { err "生成 URI 失败"; return 1; }
-    echo ""
-    cat /etc/sing-box/uris.txt
-
-    if [ -f /etc/sing-box/relay_uri.txt ]; then
-        echo ""
-        echo "=== 线路机 Reality ==="
-
-        local idx=1
-        while IFS= read -r uri; do
-            [ -z "$uri" ] && continue
-
-            local name
-            name="${uri##*#}"
-
-            if [ -z "$name" ] || [ "$name" = "$uri" ]; then
-                name="relay-reality-${idx}"
-            fi
-
-            echo "【${name}】"
-            echo "$uri"
-            echo ""
-            idx=$((idx + 1))
-        done < /etc/sing-box/relay_uri.txt
-    fi
-}
-
-# 查看配置文件路径
-action_view_config() {
-    echo "$CONFIG_PATH"
-}
-
-# 编辑配置
-action_edit_config() {
-    if [ ! -f "$CONFIG_PATH" ]; then
-        err "配置文件不存在: $CONFIG_PATH"
-        return 1
-    fi
-    
-    ${EDITOR:-nano} "$CONFIG_PATH" 2>/dev/null || ${EDITOR:-vi} "$CONFIG_PATH"
-    
-    if command -v sing-box >/dev/null 2>&1; then
-        if sing-box check -c "$CONFIG_PATH" >/dev/null 2>&1; then
-            info "配置校验通过,已重启服务"
-            service_restart || warn "重启失败"
-            generate_uris || true
-        else
-            warn "配置校验失败,服务未重启"
-        fi
-    fi
-}
-
-# 重置SS端口
-action_reset_ss() {
-    read_config || return 1
-    
-    if [ "${ENABLE_SS:-false}" != "true" ]; then
-        err "SS 协议未启用"
-        return 1
-    fi
-    
-    read -p "输入新的 SS 端口(回车保持 $SS_PORT): " new_port
-    new_port="${new_port:-$SS_PORT}"
-    
-    info "正在停止服务..."
-    service_stop || warn "停止服务失败"
-    
-    cp "$CONFIG_PATH" "${CONFIG_PATH}.bak"
-    
-    jq --argjson port "$new_port" '
-    .inbounds |= map(if .type=="shadowsocks" then .listen_port = $port else . end)
-    ' "$CONFIG_PATH" > "${CONFIG_PATH}.tmp" && mv "${CONFIG_PATH}.tmp" "$CONFIG_PATH"
-    
-    info "已启动服务并更新 SS 端口: $new_port"
-    service_start || warn "启动服务失败"
-    sleep 1
-    generate_uris || warn "生成 URI 失败"
-}
-
-# 重置HY2端口
-action_reset_hy2() {
-    read_config || return 1
-    
-    if [ "${ENABLE_HY2:-false}" != "true" ]; then
-        err "HY2 协议未启用"
-        return 1
-    fi
-    
-    read -p "输入新的 HY2 端口(回车保持 $HY2_PORT): " new_port
-    new_port="${new_port:-$HY2_PORT}"
-    
-    info "正在停止服务..."
-    service_stop || warn "停止服务失败"
-    
-    cp "$CONFIG_PATH" "${CONFIG_PATH}.bak"
-    
-    jq --argjson port "$new_port" '
-    .inbounds |= map(if .type=="hysteria2" then .listen_port = $port else . end)
-    ' "$CONFIG_PATH" > "${CONFIG_PATH}.tmp" && mv "${CONFIG_PATH}.tmp" "$CONFIG_PATH"
-    
-    info "已启动服务并更新 HY2 端口: $new_port"
-    service_start || warn "启动服务失败"
-    sleep 1
-    generate_uris || warn "生成 URI 失败"
-}
-
-# 重置TUIC端口
-action_reset_tuic() {
-    read_config || return 1
-    
-    if [ "${ENABLE_TUIC:-false}" != "true" ]; then
-        err "TUIC 协议未启用"
-        return 1
-    fi
-    
-    read -p "输入新的 TUIC 端口(回车保持 $TUIC_PORT): " new_port
-    new_port="${new_port:-$TUIC_PORT}"
-    
-    info "正在停止服务..."
-    service_stop || warn "停止服务失败"
-    
-    cp "$CONFIG_PATH" "${CONFIG_PATH}.bak"
-    
-    jq --argjson port "$new_port" '
-    .inbounds |= map(if .type=="tuic" then .listen_port = $port else . end)
-    ' "$CONFIG_PATH" > "${CONFIG_PATH}.tmp" && mv "${CONFIG_PATH}.tmp" "$CONFIG_PATH"
-    
-    info "已启动服务并更新 TUIC 端口: $new_port"
-    service_start || warn "启动服务失败"
-    sleep 1
-    generate_uris || warn "生成 URI 失败"
-}
-
-# 重置Reality端口
-action_reset_reality() {
-    read_config || return 1
-    
-    if [ "${ENABLE_REALITY:-false}" != "true" ]; then
-        err "Reality 协议未启用"
-        return 1
-    fi
-    
-    read -p "输入新的 Reality 端口(回车保持 $REALITY_PORT): " new_port
-    new_port="${new_port:-$REALITY_PORT}"
-    
-    info "正在停止服务..."
-    service_stop || warn "停止服务失败"
-    
-    cp "$CONFIG_PATH" "${CONFIG_PATH}.bak"
-    
-    jq --argjson port "$new_port" '
-    .inbounds |= map(if .type=="vless" then .listen_port = $port else . end)
-    ' "$CONFIG_PATH" > "${CONFIG_PATH}.tmp" && mv "${CONFIG_PATH}.tmp" "$CONFIG_PATH"
-    
-    info "已启动服务并更新 Reality 端口: $new_port"
-    service_start || warn "启动服务失败"
-    sleep 1
-    generate_uris || warn "生成 URI 失败"
-}
-
-# 更新sing-box
-action_update() {
-    info "开始更新 sing-box..."
-    if [ "$OS" = "alpine" ]; then
-        apk update && apk upgrade sing-box || bash <(curl -fsSL https://sing-box.app/install.sh)
-    else
-        bash <(curl -fsSL https://sing-box.app/install.sh)
-    fi
-    
-    info "更新完成,已重启服务..."
-    if command -v sing-box >/dev/null 2>&1; then
-        NEW_VER=$(sing-box version 2>/dev/null | head -n1)
-        info "当前版本: $NEW_VER"
-        service_restart || warn "重启失败"
-    fi
-}
-
-# 卸载
-action_uninstall() {
-    read -p "确认卸载 sing-box?(y/N): " confirm
-    [[ ! "$confirm" =~ ^[Yy]$ ]] && info "已取消" && return 0
-    
-    info "正在卸载..."
-    service_stop || true
-    if [ "$OS" = "alpine" ]; then
-        rc-update del sing-box default 2>/dev/null || true
-        rm -f /etc/init.d/sing-box
-        apk del sing-box 2>/dev/null || true
-    else
-        systemctl stop sing-box 2>/dev/null || true
-        systemctl disable sing-box 2>/dev/null || true
-        rm -f /etc/systemd/system/sing-box.service
-        systemctl daemon-reload 2>/dev/null || true
-        apt purge -y sing-box >/dev/null 2>&1 || true
-    fi
-    rm -rf /etc/sing-box /var/log/sing-box* /usr/local/bin/sb /usr/bin/sing-box /root/node_names.txt 2>/dev/null || true
-    info "卸载完成"
-}
-
-# 获取下一个出站编号
-get_next_outbound_index() {
-    local max_index
-    max_index=$(jq -r '
-      [
-        (.outbounds[]?.tag // empty)
-        | select(test("^landing-out-[0-9]+$"))
-        | capture("landing-out-(?<n>[0-9]+)").n
-        | tonumber
-      ]
-      | if length == 0 then 0 else max end
-    ' "$CONFIG_PATH" 2>/dev/null || echo 0)
-
-    echo $((max_index + 1))
-}
-
-# 新增线路机入站
-create_relay_inbound() {
-    echo ""
-    echo "请输入节点名称(留空则默认协议名):"
-    read -r RELAY_NODE_NAME
-
-    if [[ -n "$RELAY_NODE_NAME" ]]; then
-        RELAY_SUFFIX="-${RELAY_NODE_NAME}"
-    else
-        RELAY_SUFFIX=""
-    fi
-
-    echo ""
-    info "=== 新增线路机入站 ==="
-    echo "1) Shadowsocks (SS)"
-    echo "2) Hysteria2 (HY2)"
-    echo "3) TUIC"
-    echo "4) VLESS Reality"
-    echo ""
-    read -p "请输入要新增的入站协议编号(默认 4): " RELAY_PROTOCOL
-    RELAY_PROTOCOL="${RELAY_PROTOCOL:-4}"
-
-    echo ""
-    read -p "请输入节点连接 IP 或 DDNS 域名(留空默认自动获取): " RELAY_CUSTOM_IP
-    RELAY_CUSTOM_IP="$(echo "$RELAY_CUSTOM_IP" | tr -d '[:space:]')"
-
-    case "$RELAY_PROTOCOL" in
-        4)
-            RELAY_TYPE="reality"
-            RELAY_INDEX="$(get_next_outbound_index)"
-            RELAY_TAG="relay-reality-in-${RELAY_INDEX}"
-            LANDING_TAG="landing-out-${RELAY_INDEX}"
-
-            read -p "请输入 VLESS Reality 端口(留空随机 10000-60000): " USER_RELAY_PORT
-            RELAY_PORT="${USER_RELAY_PORT:-$(rand_port)}"
-
-            RELAY_UUID=$(rand_uuid)
-
-            echo ""
-            read -p "请输入 Reality 的 SNI(留空默认 addons.mozilla.org): " RELAY_SNI
-            RELAY_SNI="$(echo "${RELAY_SNI:-addons.mozilla.org}" | tr -d '[:space:]')"
-
-            info "生成 Reality 密钥对..."
-            RELAY_KEYS=$(sing-box generate reality-keypair 2>&1) || {
-                err "生成 Reality 密钥失败"
-                return 1
-            }
-
-            RELAY_PRIVATE_KEY=$(echo "$RELAY_KEYS" | grep "PrivateKey" | awk '{print $NF}' | tr -d '\r')
-            RELAY_PUBLIC_KEY=$(echo "$RELAY_KEYS" | grep "PublicKey" | awk '{print $NF}' | tr -d '\r')
-            RELAY_SHORT_ID=$(sing-box generate rand 8 --hex 2>/dev/null || echo "0123456789abcdef")
-
-            info "线路机 Reality 入站端口: $RELAY_PORT"
-            info "线路机 Reality UUID: $RELAY_UUID"
-            info "线路机 Reality SNI: $RELAY_SNI"
-            ;;
-        *)
-            err "当前添加出站模式下，暂时建议先使用 VLESS Reality 入站"
-            return 1
-            ;;
-    esac
-}
-
-# 添加/修改出站
-action_modify_outbound() {
-    read_config || return 1
-
-    echo ""
-    info "将新增一个独立的入站、出站和路由"
-
-    echo ""
-        read -p "是否保留原来的直连节点？(Y/n): " KEEP_DIRECT
-        KEEP_DIRECT="${KEEP_DIRECT:-Y}"
-
-    echo ""
-    read -p "请输入落地机 SS 链接: " LANDING_LINK
-
-    if [[ ! "$LANDING_LINK" =~ ^ss:// ]]; then
-        err "仅支持 ss:// 链接"
-        return 1
-    fi
-
-    local raw userinfo server_part decoded
-        raw="${LANDING_LINK#ss://}"
-        raw="${raw%%#*}"
-        raw="${raw%%\?*}"
-
-    if [[ "$raw" == *@* ]]; then
-        userinfo="${raw%@*}"
-        server_part="${raw#*@}"
-
-    if [[ "$userinfo" == *%* ]]; then
-        decoded="$(url_decode "$userinfo")"
-    elif [[ "$userinfo" == *:* ]]; then
-        decoded="$userinfo"
-    else
-        decoded="$(echo "$userinfo" | base64 -d 2>/dev/null || true)"
-    fi
-    else
-        err "SS 链接格式不完整，缺少 @host:port"
-        return 1
-    fi
-
-    LANDING_METHOD="${decoded%%:*}"
-    LANDING_PASSWORD="${decoded#*:}"
-    LANDING_SERVER="${server_part%:*}"
-    LANDING_PORT="${server_part##*:}"
-
-    if [ -z "$LANDING_METHOD" ] || [ -z "$LANDING_PASSWORD" ] || [ -z "$LANDING_SERVER" ] || [ -z "$LANDING_PORT" ]; then
-        err "解析落地机链接失败"
-        return 1
-    fi
-
-    info "落地机地址: $LANDING_SERVER"
-    info "落地机端口: $LANDING_PORT"
-    info "加密方式: $LANDING_METHOD"
-
-    cp "$CONFIG_PATH" "${CONFIG_PATH}.bak.$(date +%s)"
-
-if [[ "$KEEP_DIRECT" =~ ^[Yy]$ ]]; then
-    info "保留原来的直连节点，准备新增一个线路机入站"
-
-    create_relay_inbound || return 1
-
-    jq \
-        --arg server "$LANDING_SERVER" \
-        --argjson port "$LANDING_PORT" \
-        --arg method "$LANDING_METHOD" \
-        --arg password "$LANDING_PASSWORD" \
-        --arg relay_tag "$RELAY_TAG" \
-        --arg landing_tag "$LANDING_TAG" \
-        --argjson relay_port "$RELAY_PORT" \
-        --arg relay_uuid "$RELAY_UUID" \
-        --arg relay_sni "$RELAY_SNI" \
-        --arg relay_private_key "$RELAY_PRIVATE_KEY" \
-        --arg relay_short_id "$RELAY_SHORT_ID" '
-        .outbounds = (
-          [.outbounds[] | select(.tag != $landing_tag)]
-          + [{
-              "type": "shadowsocks",
-              "tag": $landing_tag,
-              "server": $server,
-              "server_port": $port,
-              "method": $method,
-              "password": $password
-          }]
-        )
-        | .inbounds = (
-          [.inbounds[] | select(.tag != $relay_tag)]
-          + [{
-              "type": "vless",
-              "tag": $relay_tag,
-              "listen": "::",
-              "listen_port": $relay_port,
-              "users": [{
-                  "uuid": $relay_uuid,
-                  "flow": "xtls-rprx-vision"
-              }],
-              "tls": {
-                  "enabled": true,
-                  "server_name": $relay_sni,
-                  "reality": {
-                      "enabled": true,
-                      "handshake": {
-                          "server": $relay_sni,
-                          "server_port": 443
-                      },
-                      "private_key": $relay_private_key,
-                      "short_id": [$relay_short_id]
-                  }
-              }
-          }]
-        )
-        | .route = (.route // {"rules":[]})
-        | .route.rules = (
-          [.route.rules[]? | select(.inbound != $relay_tag)]
-          + [{
-              "inbound": $relay_tag,
-              "outbound": $landing_tag
-          }]
-        )
-        ' "$CONFIG_PATH" > "${CONFIG_PATH}.tmp" && mv "${CONFIG_PATH}.tmp" "$CONFIG_PATH"
-
-        info "新增线路机入站: $RELAY_TAG"
-        info "新增落地机出站: $LANDING_TAG"
-        info "监听端口: $RELAY_PORT"
-        info "UUID: $RELAY_UUID"
-        info "SNI: $RELAY_SNI"
-
-    else
-        info "不保留原来的直连节点，所有现有入站将转发到 landing-out"
-
-    jq \
-      --arg server "$LANDING_SERVER" \
-      --argjson port "$LANDING_PORT" \
-      --arg method "$LANDING_METHOD" \
-      --arg password "$LANDING_PASSWORD" '
-      . as $root
-      | ($root.inbounds | map(.tag)) as $in_tags
-      | .outbounds = (
-          [.outbounds[] | select(.tag != "landing-out")]
-          + [{
-              "type": "shadowsocks",
-              "tag": "landing-out",
-              "server": $server,
-              "server_port": $port,
-              "method": $method,
-              "password": $password
-          }]
-      )
-      | .route = {
-          "rules": [{
-              "inbound": $in_tags,
-              "outbound": "landing-out"
-          }],
-          "final": "landing-out"
-      }
-      ' "$CONFIG_PATH" > "${CONFIG_PATH}.tmp" && mv "${CONFIG_PATH}.tmp" "$CONFIG_PATH"
-fi
-
-if sing-box check -c "$CONFIG_PATH" >/dev/null 2>&1; then
-    info "出站配置校验通过"
-
-    service_restart || warn "重启服务失败"
-
-    if [[ "$KEEP_DIRECT" =~ ^[Yy]$ ]]; then
-        info "已保留原有直连节点"
-        info "新增线路机入站将转发到 landing-out"
-        echo ""
-
-        if [ -n "${RELAY_CUSTOM_IP:-}" ]; then
-            RELAY_HOST="$RELAY_CUSTOM_IP"
-        else
-            RELAY_HOST=$(get_public_ip)
-        fi
-
-            RELAY_URI="vless://${RELAY_UUID}@${RELAY_HOST}:${RELAY_PORT}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${RELAY_SNI}&fp=chrome&pbk=${RELAY_PUBLIC_KEY}&sid=${RELAY_SHORT_ID}#relay-reality-${RELAY_INDEX}${RELAY_SUFFIX}"
-
-            echo "=============== 新增线路机 Reality 链接 ==============="
-            echo "$RELAY_URI"
-            echo "======================================================="
-
-            echo "$RELAY_URI" >> /etc/sing-box/relay_uri.txt
-            info "线路机链接已保存到: /etc/sing-box/relay_uri.txt"
-        else
-        info "未保留原有直连节点"
-        info "所有现有入站流量将转发到 landing-out"
-    fi
-
-else
-    err "配置校验失败，请检查 $CONFIG_PATH"
-    return 1
-fi
-}
-
-# 删除出站
-action_delete_outbound() {
-    read_config || return 1
-
-    local outbound_rows=()
-    mapfile -t outbound_rows < <(
-        jq -r '
-          . as $root
-          | .outbounds[]? as $out
-          | select(($out.tag // "") != "")
-          | select(($out.tag | test("^(block|dns)-out$")) | not)
-          | (
-              if $out.type == "direct" then "直连出站"
-              elif $out.type == "shadowsocks" then "Shadowsocks 出站"
-              elif $out.type == "hysteria2" then "Hysteria2 出站"
-              elif $out.type == "tuic" then "TUIC 出站"
-              elif $out.type == "vless" then "VLESS Reality 出站"
-              else (($out.type // "-") + " 出站")
-              end
-            ) as $outbound_name
-          | (
-              [
-                $root.route.rules[]?
-                | select(.outbound? == $out.tag)
-                | .inbound?
-                | if type == "array" then .[] else . end
-              ]
-              | unique
-              | map(
-                  . as $in_tag
-                  | ([$root.inbounds[]?
-                      | select(.tag == $in_tag)
-                      | (
-                          if .type == "shadowsocks" then "[ss入站]: "
-                          elif .type == "hysteria2" then "[hy2入站]: "
-                          elif .type == "tuic" then "[tuic入站]: "
-                          elif .type == "vless" then "[vless入站]: "
-                          else "[" + (.type // "-") + "入站]: "
-                          end
-                        ) + ($in_tag | tostring)]
-                     | if length > 0 then .[0] else $in_tag end)
-                )
-              | join(" / ")
-            ) as $linked_inbounds
-          | [
-              ($out.tag // "-"),
-              ($out.type // "-"),
-              $outbound_name,
-              ($out.server // "-"),
-              (($out.server_port // "-") | tostring),
-              (if $linked_inbounds == "" then "-" else $linked_inbounds end)
-            ]
-          | @tsv
-        ' "$CONFIG_PATH" 2>/dev/null
-    )
-
-    if [ "${#outbound_rows[@]}" -eq 0 ]; then
-        warn "当前未检测到可删除的出站"
-        return 0
-    fi
-
-    echo ""
-    info "当前可删除的出站:"
-
-    local i tag type outbound_name server port linked_inbounds
-    for i in "${!outbound_rows[@]}"; do
-        IFS=$'\t' read -r tag type outbound_name server port linked_inbounds <<< "${outbound_rows[$i]}"
-        [ "$linked_inbounds" = "-" ] && linked_inbounds="[未绑定入站]: -"
-        if [ "$type" = "direct" ]; then
-            printf "%d) %s >> [%s]: %s\n" "$((i + 1))" "$linked_inbounds" "$outbound_name" "$tag"
-        else
-            printf "%d) %s >> [%s]: %s %s:%s\n" "$((i + 1))" "$linked_inbounds" "$outbound_name" "$tag" "$server" "$port"
-        fi
-    done
-    echo "0) 取消"
-    echo ""
-
-    local choice
-    read -p "请选择要删除的出站编号: " choice
-
-    if [ "$choice" = "0" ]; then
-        info "已取消删除"
-        return 0
-    fi
-
-    if ! [[ "$choice" =~ ^[0-9]+$ ]] || [ "$choice" -lt 1 ] || [ "$choice" -gt "${#outbound_rows[@]}" ]; then
-        warn "无效选项: $choice"
-        return 1
-    fi
-
-    IFS=$'\t' read -r tag type outbound_name server port linked_inbounds <<< "${outbound_rows[$((choice - 1))]}"
-
-    local relay_tag=""
-    if [[ "$tag" =~ ^landing-out-([0-9]+)$ ]]; then
-        relay_tag="relay-reality-in-${BASH_REMATCH[1]}"
-    elif [ "$tag" = "landing-out" ]; then
-        relay_tag="relay-reality-in"
-    fi
-
-    echo ""
-    warn "此操作将删除出站 $tag，并删除引用它的路由"
-    if [ -n "$relay_tag" ] && jq -e --arg relay_tag "$relay_tag" '.inbounds[]? | select(.tag == $relay_tag)' "$CONFIG_PATH" >/dev/null 2>&1; then
-        warn "同时会删除对应入站 $relay_tag"
-    fi
-    read -p "确认删除出站？(y/N): " confirm
-
-    if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
-        info "已取消删除"
-        return 0
-    fi
-
-    cp "$CONFIG_PATH" "${CONFIG_PATH}.bak.$(date +%s)"
-
-    jq --arg delete_out "$tag" --arg delete_in "$relay_tag" '
-      def inbound_matches($delete_in):
-        if $delete_in == "" then false
-        elif (.inbound? | type) == "array" then (.inbound | index($delete_in)) != null
-        else .inbound? == $delete_in
-        end;
-
-      .outbounds = [.outbounds[]? | select(.tag != $delete_out)]
-      | if $delete_in != "" then
-          .inbounds = [.inbounds[]? | select(.tag != $delete_in)]
-        else
-          .
-        end
-      | if .route and .route.rules then
-          .route.rules = [
-            .route.rules[]?
-            | select(
-                (.outbound? != $delete_out)
-                and (inbound_matches($delete_in) | not)
-              )
-          ]
-        else
-          .
-        end
-      | if .route and .route.final == $delete_out then
-          if ([.outbounds[]? | select(.tag == "direct-out")] | length) > 0 then
-            .route.final = "direct-out"
-          else
-            del(.route.final)
-          end
-        else
-          .
-        end
-    ' "$CONFIG_PATH" > "${CONFIG_PATH}.tmp" && mv "${CONFIG_PATH}.tmp" "$CONFIG_PATH"
-
-    if sing-box check -c "$CONFIG_PATH" >/dev/null 2>&1; then
-        info "配置校验通过，正在重启服务"
-        service_restart || warn "重启服务失败"
-        if [[ "$tag" =~ ^landing-out-([0-9]+)$ ]] && [ -f /etc/sing-box/relay_uri.txt ]; then
-            sed -i.bak "/relay-reality-${BASH_REMATCH[1]}/d" /etc/sing-box/relay_uri.txt
-        fi
-        info "已删除出站: $tag"
-    else
-        err "配置校验失败，请检查 $CONFIG_PATH"
-        return 1
-    fi
-}
-
-# 路由管理
-action_route_manage() {
-    while true; do
-        echo ""
-        echo "=========================="
-        echo " 路由管理"
-        echo "=========================="
-        echo "1) 添加出站"
-        echo "2) 删除出站"
-        echo "0) 返回上一级"
-        echo "=========================="
-        read -p "请输入选项: " route_opt
-
-        case "$route_opt" in
-            1)
-                action_modify_outbound
-                ;;
-            2)
-                action_delete_outbound
-                ;;
-            0)
-                return 0
-                ;;
-            *)
-                warn "无效选项: $route_opt"
-                ;;
-        esac
-    done
-}
-
-# 生成线路机脚本
-action_generate_relay() {
-    read_config || return 1
-    
-    # 检查是否启用了SS
-    if [ "${ENABLE_SS:-false}" != "true" ]; then
-        warn "未检测到 SS 协议,需要先部署 SS 作为入站"
-        read -p "是否现在部署 SS 协议?(y/N): " deploy_ss
-        if [[ "$deploy_ss" =~ ^[Yy]$ ]]; then
-            info "开始部署 SS 协议..."
-            
-            # 让用户选择端口
-            read -p "请输入 SS 端口(留空则随机 10000-60000): " USER_SS_PORT
-            SS_PORT="${USER_SS_PORT:-$(rand_port)}"
-            SS_PSK=$(rand_pass)
-            SS_METHOD="aes-128-gcm"
-            
-            info "SS 端口: $SS_PORT | 密码已自动生成"
-            
-            info "正在停止服务..."
-            service_stop || warn "停止服务失败"
-            
-            cp "$CONFIG_PATH" "${CONFIG_PATH}.bak"
-            
-            # 添加 SS inbound
-            jq --argjson port "$SS_PORT" --arg psk "$SS_PSK" '
-            .inbounds += [{
-              "type": "shadowsocks",
-              "listen": "::",
-              "listen_port": $port,
-              "method": "aes-128-gcm",
-              "password": $psk,
-              "tag": "ss-in"
-            }]
-            ' "$CONFIG_PATH" > "${CONFIG_PATH}.tmp" && mv "${CONFIG_PATH}.tmp" "$CONFIG_PATH"
-            
-            # 更新缓存和协议标记
-            sed -i 's/ENABLE_SS=false/ENABLE_SS=true/' "$CACHE_FILE" 2>/dev/null || echo "ENABLE_SS=true" >> "$CACHE_FILE"
-            echo "SS_PORT=$SS_PORT" >> "$CACHE_FILE"
-            echo "SS_PSK=$SS_PSK" >> "$CACHE_FILE"
-            echo "SS_METHOD=$SS_METHOD" >> "$CACHE_FILE"
-            
-            # 同步更新协议标记文件
-            PROTOCOL_FILE="/etc/sing-box/.protocols"
-            if [ -f "$PROTOCOL_FILE" ]; then
-                sed -i 's/ENABLE_SS=false/ENABLE_SS=true/' "$PROTOCOL_FILE"
-            else
-                echo "ENABLE_SS=true" >> "$PROTOCOL_FILE"
-            fi
-            
-            # 更新当前会话变量
-            ENABLE_SS=true
-            
-            info "SS 已部署 - 端口: $SS_PORT"
-            service_start || warn "启动服务失败"
-            sleep 1
-            
-            # 重新读取配置
-            read_config
-        else
-            err "取消生成线路机脚本"
-            return 1
-        fi
-    fi
-    
-    # 线路机模板使用 CUSTOM_IP（若设置）或当前公共 IP
-    if [ -n "${CUSTOM_IP:-}" ]; then
-        INBOUND_IP="${CUSTOM_IP}"
-    else
-        INBOUND_IP="$(get_public_ip)"
-    fi
-
-    PUBLIC_IP="$INBOUND_IP"
-    RELAY_SCRIPT="/tmp/relay-install.sh"
-    
-    info "正在生成线路机脚本: $RELAY_SCRIPT"
-    
-    cat > "$RELAY_SCRIPT" <<'RELAY_EOF'
-#!/usr/bin/env bash
-set -euo pipefail
-
-info() { echo -e "\033[1;34m[INFO]\033[0m $*"; }
-err()  { echo -e "\033[1;31m[ERR]\033[0m $*" >&2; }
-
-[ "$(id -u)" != "0" ] && err "必须以 root 运行" && exit 1
-
-detect_os(){
-    . /etc/os-release 2>/dev/null || true
-    case "${ID:-}" in
-        alpine) OS=alpine ;;
-        debian|ubuntu) OS=debian ;;
-        centos|rhel|fedora) OS=redhat ;;
-        *) OS=unknown ;;
-    esac
-}
-detect_os
-
-info "安装依赖..."
-case "$OS" in
-    alpine) apk update; apk add --no-cache curl jq bash openssl ca-certificates ;;
-    debian) apt-get update -y; apt-get install -y curl jq bash openssl ca-certificates ;;
-    redhat) yum install -y curl jq bash openssl ca-certificates ;;
-esac
-
-info "安装 sing-box..."
-case "$OS" in
-    alpine) apk add --repository=http://dl-cdn.alpinelinux.org/alpine/edge/community sing-box ;;
-    *) bash <(curl -fsSL https://sing-box.app/install.sh) ;;
-esac
-
-UUID=$(cat /proc/sys/kernel/random/uuid 2>/dev/null || echo "00000000-0000-0000-0000-000000000000")
-
-info "生成 Reality 密钥对"
-REALITY_KEYS=$(sing-box generate reality-keypair 2>/dev/null || echo "")
-REALITY_PK=$(echo "$REALITY_KEYS" | grep "PrivateKey" | awk '{print $NF}' | tr -d '\r' || echo "")
-REALITY_PUB=$(echo "$REALITY_KEYS" | grep "PublicKey" | awk '{print $NF}' | tr -d '\r' || echo "")
-REALITY_SID=$(sing-box generate rand 8 --hex 2>/dev/null || echo "0123456789abcdef")
-
-read -p "请输入线路机监听端口(留空随机 20000-65000): " USER_PORT
-LISTEN_PORT="${USER_PORT:-$(shuf -i 20000-65000 -n 1 2>/dev/null || echo 20443)}"
-
-mkdir -p /etc/sing-box
-
-cat > /etc/sing-box/config.json <<EOF
-{
-  "log": { "level": "info", "timestamp": true },
-  "inbounds": [
-    {
-      "type": "vless",
-      "listen": "::",
-      "listen_port": $LISTEN_PORT,
-      "sniff": true,
-      "users": [{ "uuid": "$UUID", "flow": "xtls-rprx-vision" }],
-      "tls": {
-        "enabled": true,
-        "server_name": "__REALITY_SNI__",
-        "reality": {
-          "enabled": true,
-          "handshake": { "server": "__REALITY_SNI__", "server_port": 443 },
-          "private_key": "$REALITY_PK",
-          "short_id": ["$REALITY_SID"]
-        }
-      },
-      "tag": "vless-in"
-    }
-  ],
-  "outbounds": [
-    {
-      "type": "shadowsocks",
-      "server": "__INBOUND_IP__",
-      "server_port": __INBOUND_PORT__,
-      "method": "__INBOUND_METHOD__",
-      "password": "__INBOUND_PASSWORD__",
-      "tag": "relay-out"
-    },
-    { "type": "direct", "tag": "direct-out" }
-  ],
-  "route": { "rules": [{ "inbound": "vless-in", "outbound": "relay-out" }] }
-}
-EOF
-
-if [ "$OS" = "alpine" ]; then
-    cat > /etc/init.d/sing-box <<'SVC'
-#!/sbin/openrc-run
-name="sing-box"
-command="/usr/bin/sing-box"
-command_args="run -c /etc/sing-box/config.json"
-command_background="yes"
-pidfile="/run/sing-box.pid"
-supervisor=supervise-daemon
-supervise_daemon_args="--respawn-max 0 --respawn-delay 5"
-
-depend() { need net; }
-SVC
-    chmod +x /etc/init.d/sing-box
-    rc-update add sing-box default
-    rc-service sing-box restart
-else
-    cat > /etc/systemd/system/sing-box.service <<'SYSTEMD'
-[Unit]
-Description=Sing-box Relay
-After=network.target
-[Service]
-ExecStart=/usr/bin/sing-box run -c /etc/sing-box/config.json
-Restart=on-failure
-RestartSec=10s
-[Install]
-WantedBy=multi-user.target
-SYSTEMD
-    systemctl daemon-reload
-    systemctl enable sing-box
-    systemctl restart sing-box
-fi
-
-PUB_IP=$(curl -s https://api.ipify.org 2>/dev/null || echo "YOUR_RELAY_IP")
-
-# 生成并保存链接
-RELAY_URI="vless://$UUID@$PUB_IP:$LISTEN_PORT?encryption=none&flow=xtls-rprx-vision&security=reality&sni=__REALITY_SNI__&fp=chrome&pbk=$REALITY_PUB&sid=$REALITY_SID#relay"
-
-mkdir -p /etc/sing-box
-echo "$RELAY_URI" > /etc/sing-box/relay_uri.txt
-
-echo ""
-info "✅ 安装完成"
-echo "=============== 中转节点 Reality 链接 ==============="
-echo "$RELAY_URI"
-echo "===================================================="
-echo ""
-info "💡 链接已保存到: /etc/sing-box/relay_uri.txt"
-info "💡 查看链接命令: cat /etc/sing-box/relay_uri.txt"
-RELAY_EOF
-
-    # 替换占位符（INBOUND_IP/PORT/METHOD/PASSWORD 同时替换 REALITY_SNI）
-    sed -i "s|__INBOUND_IP__|$INBOUND_IP|g" "$RELAY_SCRIPT"
-    sed -i "s|__INBOUND_PORT__|$SS_PORT|g" "$RELAY_SCRIPT"
-    sed -i "s|__INBOUND_METHOD__|$SS_METHOD|g" "$RELAY_SCRIPT"
-    sed -i "s|__INBOUND_PASSWORD__|$SS_PSK|g" "$RELAY_SCRIPT"
-    sed -i "s|__REALITY_SNI__|${REALITY_SNI:-addons.mozilla.org}|g" "$RELAY_SCRIPT"
-    
-    chmod +x "$RELAY_SCRIPT"
-    
-    info "✅ 线路机脚本已生成: $RELAY_SCRIPT"
-    echo ""
-    info "请复制以下内容到线路机执行:"
-    echo "----------------------------------------"
-    cat "$RELAY_SCRIPT"
-    echo "----------------------------------------"
-    echo ""
-    info "在线路机执行命令示例："
-    echo "   nano /tmp/relay-install.sh 保存后执行"
-    echo "   chmod +x /tmp/relay-install.sh && bash /tmp/relay-install.sh"
-    echo ""
-    info "复制执行完成后，即可在线路机完成 sing-box 中转节点部署。"
-}
-
-# 动态生成菜单
-show_menu() {
-    read_config 2>/dev/null || true
-    
-    cat <<'MENU'
-
-==========================
- Sing-box 管理面板 (快速指令sb)
-==========================
-1) 查看协议链接
-2) 查看配置文件路径
-3) 编辑配置文件
-MENU
-
-    # 构建协议重置选项映射
-    declare -g -A MENU_MAP
-    local option=4
-    
-    if [ "${ENABLE_SS:-false}" = "true" ]; then
-        echo "$option) 重置 SS 端口"
-        MENU_MAP[$option]="reset_ss"
-        option=$((option + 1))
-    fi
-    
-    if [ "${ENABLE_HY2:-false}" = "true" ]; then
-        echo "$option) 重置 HY2 端口"
-        MENU_MAP[$option]="reset_hy2"
-        option=$((option + 1))
-    fi
-    
-    if [ "${ENABLE_TUIC:-false}" = "true" ]; then
-        echo "$option) 重置 TUIC 端口"
-        MENU_MAP[$option]="reset_tuic"
-        option=$((option + 1))
-    fi
-    
-    if [ "${ENABLE_REALITY:-false}" = "true" ]; then
-        echo "$option) 重置 Reality 端口"
-        MENU_MAP[$option]="reset_reality"
-        option=$((option + 1))
-    fi
-    
-    # 固定功能选项
-    MENU_MAP[$option]="start"
-    echo "$option) 启动服务"
-    option=$((option + 1))
-    
-    MENU_MAP[$option]="stop"
-    echo "$((option))) 停止服务"
-    option=$((option + 1))
-    
-    MENU_MAP[$option]="restart"
-    echo "$((option))) 重启服务"
-    option=$((option + 1))
-    
-    MENU_MAP[$option]="status"
-    echo "$((option))) 查看状态"
-    option=$((option + 1))
-    
-    MENU_MAP[$option]="update"
-    echo "$option) 更新 sing-box"
-    option=$((option + 1))
-
-    MENU_MAP[$option]="route_manage"
-    echo "$option) 路由管理"
-    option=$((option + 1))
-
-    MENU_MAP[$option]="relay"
-    echo "$((option))) 生成线路机脚本(出口为本机ss协议)"
-    option=$((option + 1))
-    
-    MENU_MAP[$option]="uninstall"
-    echo "$((option))) 卸载 sing-box"
-    
-    cat <<MENU2
-0) 退出
-==========================
-MENU2
-}
-
-# 主循环
-while true; do
-    show_menu
-    read -p "请输入选项: " opt
-    
-    # 处理退出
-    if [ "$opt" = "0" ]; then
-        exit 0
-    fi
-    
-    # 处理固定选项
-    case "$opt" in
-        1) action_view_uri ;;
-        2) action_view_config ;;
-        3) action_edit_config ;;
-        *)
-            # 处理动态选项
-            action="${MENU_MAP[$opt]:-}"
-            case "$action" in
-                reset_ss) action_reset_ss ;;
-                reset_hy2) action_reset_hy2 ;;
-                reset_tuic) action_reset_tuic ;;
-                reset_reality) action_reset_reality ;;
-                start) service_start && info "已启动" ;;
-                stop) service_stop && info "已停止" ;;
-                restart) service_restart && info "已重启" ;;
-                status) service_status ;;
-                update) action_update ;;
-                route_manage) action_route_manage ;;
-                modify_outbound) action_modify_outbound ;;
-                relay) action_generate_relay ;;
-                uninstall) action_uninstall; exit 0 ;;
-                *) warn "无效选项: $opt" ;;
-            esac
-            ;;
-    esac
-    
-    echo ""
-done
-SB_SCRIPT
-
-chmod +x "$SB_PATH"
-info "✅ 管理面板已创建,可输入 sb 打开管理面板"
+# A named temporary file keeps stdin available for interactive prompts.
+engine=$(mktemp)
+trap 'rm -f "$engine"' EXIT
+cat > "$engine" <<'PY_ENGINE'
+import base64
+import copy
+import fcntl
+import hashlib
+import ipaddress
+import json
+import os
+import pathlib
+import platform
+import re
+import secrets
+import shlex
+import shutil
+import socket
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import unittest
+from unittest import mock
+import urllib.parse as url
+import uuid
+
+ROOT = pathlib.Path('/etc/sing-box')
+CONFIG = ROOT / 'config.json'
+META = ROOT / '.singbox-sh-v2.json'
+BIN = pathlib.Path('/usr/local/lib/singbox-sh/sing-box')
+PANEL = pathlib.Path('/usr/local/bin/sb')
+BACKUPS = ROOT / 'backups-v2'
+FAMILY = os.environ.get('SB_FAMILY', '')
+UNIT = pathlib.Path('/etc/init.d/sing-box' if FAMILY == 'alpine' else '/etc/systemd/system/sing-box.service')
+SOURCE = pathlib.Path(sys.argv[1]).resolve()
+ARGS = sys.argv[2:]
+LAUNCHER = '#!/usr/bin/env bash\n# singbox-sh V2.0 review candidate — ErrorCode36459\n# Single-file Bash entry point; Python 3 standard library handles JSON and transactions.\nset -euo pipefail\numask 077\nif [[ ${1:-} != --self-test && ${1:-} != --help && ${EUID} -ne 0 ]]; then\n    echo \'请以 root 运行。\' >&2; exit 1\nfi\nif [[ ${1:-} == --help ]]; then\n    printf \'%s\\n\' \'bash install-singbox-sh-v2.0.sh         新部署 / 旧版迁移\' \'sb                                    管理面板\' \'bash install-singbox-sh-v2.0.sh --self-test  离线自测（不修改系统）\'; exit 0\nfi\nif [[ ${1:-} != --self-test ]]; then\n    . /etc/os-release\n    case " ${ID:-} ${ID_LIKE:-} " in\n        *alpine*) FAMILY=alpine;;\n        *debian*|*ubuntu*) FAMILY=debian;;\n        *rhel*|*fedora*|*centos*|*rocky*|*almalinux*) FAMILY=redhat;;\n        *) echo \'不支持的发行版\' >&2; exit 1;;\n    esac\n    export SB_FAMILY=$FAMILY\n    if ! command -v python3 >/dev/null || ! command -v curl >/dev/null || ! command -v openssl >/dev/null || ! command -v ss >/dev/null; then\n        case "$FAMILY" in\n            alpine) apk add --no-cache python3 curl openssl ca-certificates iproute2;;\n            debian) apt-get update; DEBIAN_FRONTEND=noninteractive apt-get install -y python3 curl openssl ca-certificates iproute2;;\n            redhat) if command -v dnf >/dev/null; then dnf install -y python3 curl openssl ca-certificates iproute; else yum install -y python3 curl openssl ca-certificates iproute; fi;;\n        esac\n    fi\nfi\n# A named temporary file keeps stdin available for interactive prompts.\nengine=$(mktemp)\ntrap \'rm -f "$engine"\' EXIT\ncat > "$engine" <<\'PY_ENGINE\'\n'
+RELEASE_API = 'https://api.github.com/repos/SagerNet/sing-box/releases/latest'
+PROTOCOLS = [('shadowsocks','SS','ss-in'), ('hysteria2','HY2','hy2-in'), ('tuic','TUIC','tuic-in'), ('vless','VLESS Reality','vless-in'), ('anytls','AnyTLS','anytls-in'), ('snell','Snell','snell-in'), ('naive','NaiveProxy','naive-in'), ('trojan','Trojan','trojan-in')]
+NAMES = {k:n for k,n,_ in PROTOCOLS}
+TLS_TYPES = {'hysteria2','tuic','anytls','naive','trojan'}
+MIN_VERSION = (1,14,0)
+# Network access and system mutation are performed only in main(), never on import.
+class Abort(Exception): pass
+
+def log(message): print('[INFO] ' + str(message), flush=True)
+def warn(message): print('[WARN] ' + str(message), file=sys.stderr, flush=True)
+def ask(prompt, default=None):
+    v = input(prompt).strip()
+    return default if not v and default is not None else v
+
+def yes(prompt): return ask(prompt + ' (y/N): ').lower() == 'y'
+
+def run(args, capture=False, check=True, data=None, quiet=False):
+    kwargs = {'check':check}
+    if data is not None: kwargs['input'] = data
+    if capture: kwargs.update(stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    elif quiet: kwargs.update(stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        return subprocess.run([str(x) for x in args], **kwargs)
+    except subprocess.CalledProcessError as exc:
+        detail = (exc.stderr or b'').decode(errors='replace').strip()
+        raise Abort('命令失败: ' + str(args[0]) + ('：' + detail if detail else '')) from exc
+    except OSError as exc: raise Abort(str(exc)) from exc
+
+def output(args, data=None): return run(args, capture=True, data=data).stdout.decode().strip()
+
+def read_json(path):
+    try: return json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError) as e: raise Abort('无法读取 JSON: %s: %s' % (path,e)) from e
+
+def temp_file(directory, prefix='.candidate-'):
+    fd, path = tempfile.mkstemp(prefix=prefix, dir=str(directory)); os.close(fd)
+    return pathlib.Path(path)
+
+def atomic_bytes(path, data, mode=0o600):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = temp_file(path.parent)
+    try:
+        with tmp.open('wb') as f:
+            f.write(data); f.flush(); os.fsync(f.fileno())
+        tmp.chmod(mode); os.replace(str(tmp), str(path))
+    finally:
+        if tmp.exists(): tmp.unlink()
+
+def atomic_json(path, data): atomic_bytes(path, (json.dumps(data, ensure_ascii=False, indent=2)+'\n').encode())
+
+def atomic_copy(src, dst, mode=0o600):
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = temp_file(dst.parent)
+    try:
+        shutil.copyfile(str(src), str(tmp)); tmp.chmod(mode); os.replace(str(tmp),str(dst))
+    finally:
+        if tmp.exists(): tmp.unlink()
+
+def valid_tag(tag): return isinstance(tag,str) and bool(re.fullmatch(r'[A-Za-z0-9_.-]{1,80}', tag))
+def new_tag(cfg, stem):
+    used = {x.get('tag') for x in cfg.get('inbounds',[])+cfg.get('outbounds',[])}
+    if stem not in used: return stem
+    for i in range(1,100000):
+        if '%s-%d'%(stem,i) not in used: return '%s-%d'%(stem,i)
+    raise Abort('标签已耗尽')
+
+def base_config():
+    return {'log':{'level':'info','timestamp':True},'dns':{'servers':[{'type':'local','tag':'local-dns'}],'final':'local-dns'},'inbounds':[], 'outbounds':[{'type':'direct','tag':'direct-out'}], 'route':{'default_domain_resolver':'local-dns','final':'direct-out','rules':[]}}
+
+def direct_tag(cfg):
+    for item in cfg.get('outbounds',[]):
+        if item.get('type') == 'direct' and item.get('tag'): return item['tag']
+    raise Abort('配置不存在直连出站')
+
+def route_final(cfg):
+    return cfg.get('route',{}).get('final') or cfg['outbounds'][0].get('tag')
+
+def tags_of(rule):
+    val = rule.get('inbound',[])
+    if isinstance(val,str): return [val]
+    return val if isinstance(val,list) else []
+
+def plain_binding(rule):
+    return isinstance(rule,dict) and set(rule).issubset({'inbound','action','outbound'}) and rule.get('action','route')=='route' and bool(tags_of(rule)) and isinstance(rule.get('outbound'),str)
+
+def migrate_config(old):
+    # Preserve every inbound, outbound, credential, certificate path and routing target.
+    cfg = copy.deepcopy(old)
+    if not isinstance(cfg.get('inbounds'),list) or not cfg.get('outbounds'): raise Abort('非预期的旧配置结构')
+    if any(not isinstance(x,dict) or not x.get('tag') for x in cfg['inbounds']+cfg['outbounds']): raise Abort('存在未命名入站/出站，请先人工迁移')
+    for group in ('inbounds','outbounds'):
+        all_tags=[i['tag'] for i in cfg[group]]
+        if len(all_tags)!=len(set(all_tags)): raise Abort('重复标签，请先人工修复')
+    route=cfg.setdefault('route',{}); rules=route.setdefault('rules',[])
+    if not isinstance(rules,list): raise Abort('无法迁移自定义 route.rules')
+    if 'dns' not in cfg:
+        cfg['dns']={'servers':[{'type':'local','tag':'local-dns'}],'final':'local-dns'}
+    dns=cfg['dns']; servers=dns.get('servers',[])
+    if not servers or any(not x.get('type') or 'address' in x for x in servers):
+        raise Abort('存在旧版或自定义 DNS 格式；请先按官方迁移文档处理，原配置未改动')
+    resolver=dns.get('final') or servers[0].get('tag')
+    if not route.get('default_domain_resolver'):
+        if not resolver: raise Abort('DNS 缺少可用的 resolver 标签')
+        route['default_domain_resolver']=resolver
+    final=route_final(cfg)
+    if not any(x.get('type')=='direct' for x in cfg['outbounds']):
+        cfg['outbounds'].append({'type':'direct','tag':new_tag(cfg,'direct-out')})
+    route.setdefault('final',final or direct_tag(cfg))
+    sniff=[]
+    for i in cfg['inbounds']:
+        if any(k in i for k in ('sniff_override_destination','domain_strategy','sniff_timeout')):
+            raise Abort('发现脚本之外的旧版入站字段，请人工迁移: '+i['tag'])
+        if i.pop('sniff',False): sniff.append({'inbound':[i['tag']],'action':'sniff'})
+    route['rules']=sniff+[{**r,'action':'route'} if plain_binding(r) else r for r in rules]
+    return cfg
+
+def bind_config(cfg, inbound_tags, target):
+    c=copy.deepcopy(cfg); selected=set(inbound_tags)
+    if not selected or not selected.issubset({i['tag'] for i in c['inbounds']}): raise Abort('无效入站选择')
+    if target not in {i['tag'] for i in c['outbounds']}: raise Abort('无效出站选择')
+    rules=[]
+    for rule in c.setdefault('route',{}).get('rules',[]):
+        if plain_binding(rule):
+            remaining=[x for x in tags_of(rule) if x not in selected]
+            if remaining: rules.append({**rule,'inbound':remaining,'action':'route'})
+        else: rules.append(rule)
+    # Preserve custom route order and specificity. Earlier custom rules can override the simple binding.
+    rules.append({'inbound':list(dict.fromkeys(inbound_tags)),'action':'route','outbound':target})
+    c['route']['rules']=rules
+    return c
+
+def bound_target(cfg, tag):
+    for rule in cfg.get('route',{}).get('rules',[]):
+        if plain_binding(rule) and tag in tags_of(rule): return rule['outbound']
+    return route_final(cfg)
+
+def nonplain_route_warning(cfg):
+    return any(not plain_binding(r) and r.get('action')!='sniff' for r in cfg.get('route',{}).get('rules',[]))
+
+def references(obj, tag):
+    # Conservative: reject deletion if any remaining configuration value equals the tag.
+    if isinstance(obj,dict): return any(references(v,tag) for v in obj.values())
+    if isinstance(obj,list): return any(references(v,tag) for v in obj)
+    return obj==tag
+
+def delete_outbound_config(cfg, tag, replacement):
+    if tag==replacement or tag==direct_tag(cfg): raise Abort('不能删除直连或将出站迁移到自身')
+    if tag not in {o['tag'] for o in cfg['outbounds']} or replacement not in {o['tag'] for o in cfg['outbounds']}: raise Abort('未知出站')
+    c=copy.deepcopy(cfg)
+    for r in c.get('route',{}).get('rules',[]):
+        if plain_binding(r) and r.get('outbound')==tag: r['outbound']=replacement
+    if route_final(c)==tag: c['route']['final']=replacement
+    c['outbounds']=[o for o in c['outbounds'] if o['tag']!=tag]
+    if references(c,tag): raise Abort('其他自定义规则/DNS/出站仍引用此标签，请先解除引用')
+    return c
+
+def b64(data): return base64.urlsafe_b64encode(data).decode().rstrip('=')
+def unb64(v):
+    try: return base64.b64decode(v+'='*((-len(v))%4),altchars=b'-_',validate=True)
+    except (ValueError, TypeError) as e: raise Abort('Base64 格式无效') from e
+
+def decode_pct(s):
+    if re.search(r'%(?![0-9a-fA-F]{2})',s): raise Abort('URL 百分号编码无效')
+    try: return url.unquote(s,errors='strict')
+    except UnicodeError as e: raise Abort('URL 编码无效') from e
+
+def valid_host(host):
+    host=host.strip().strip('[]')
+    try: return str(ipaddress.ip_address(host))
+    except ValueError: pass
+    try: host=host.encode('idna').decode('ascii').lower()
+    except UnicodeError: raise Abort('域名无效')
+    if len(host)>253 or not all(re.fullmatch(r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?',x) for x in host.rstrip('.').split('.')): raise Abort('IP 或域名无效')
+    return host.rstrip('.')
+
+def port_number(s):
+    if not re.fullmatch(r'[0-9]{1,5}',str(s)) or not 1<=int(s)<=65535: raise Abort('端口必须为 1-65535 的整数')
+    return int(s)
+
+def host_uri(host): return '['+host+']' if ':' in host and not host.startswith('[') else host
+
+def parse_ss_link(link, tag):
+    if not link.startswith('ss://'): raise Abort('目前落地机出站只支持 SS 链接')
+    raw=link[5:].split('#',1)[0]; base,sep,query=raw.partition('?')
+    if sep and query and url.parse_qs(query).get('plugin'): raise Abort('暂不支持 SS 插件参数，未修改配置')
+    if '@' not in base:
+        try: base=unb64(decode_pct(base)).decode('utf-8')
+        except UnicodeError as e: raise Abort('SS 链接编码错误') from e
+    if '@' not in base: raise Abort('SS 链接缺少地址')
+    u,hostport=base.rsplit('@',1); u=decode_pct(u)
+    if ':' not in u:
+        try: u=unb64(u).decode('utf-8')
+        except UnicodeError as e: raise Abort('SS 凭据编码错误') from e
+    if ':' not in u: raise Abort('缺少 SS 加密方式或密码')
+    method,password=u.split(':',1)
+    try: p=url.urlsplit('ss://'+hostport); host=valid_host(p.hostname or ''); port=port_number(p.port)
+    except ValueError as e: raise Abort('SS 地址无效，IPv6 请使用方括号') from e
+    if p.path not in ('','/') or p.username or not method or not password: raise Abort('SS 链接格式无效')
+    if method.startswith('2022-blake3-aes-'):
+        keylen=16 if method=='2022-blake3-aes-128-gcm' else 32
+        for key in password.split(':'):
+            if len(unb64(key))!=keylen: raise Abort('SS 2022 PSK 长度错误')
+    return {'type':'shadowsocks','tag':tag,'server':host,'server_port':port,'method':method,'password':password}
+
+def networks(inbound):
+    t=inbound.get('type'); n=inbound.get('network')
+    if n in ('tcp','udp') and t in ('shadowsocks','naive'): return {n}
+    if t in ('hysteria2','tuic'): return {'udp'}
+    if t in ('vless','anytls','trojan','vmess'): return {'tcp'}
+    return {'tcp','udp'} # SS, Naive both, Snell (conservative), unknown types
+
+def listener_ports(net):
+    # ss output without process/extended columns: local endpoint precedes peer.
+    text=output(['ss','-H','-l','-n','-t' if net=='tcp' else '-u'])
+    found=set()
+    for line in text.splitlines():
+        fields=line.split()
+        if len(fields)>=4:
+            part=fields[-2].rsplit(':',1)[-1]
+            if part.isdigit(): found.add(int(part))
+    return found
+
+def port_available(cfg, port, nets, current=None, occupied=None):
+    port=port_number(port)
+    for i in cfg.get('inbounds',[]):
+        if i.get('tag')!=current and i.get('listen_port')==port and nets & networks(i): return False
+    same=next((i for i in cfg.get('inbounds',[]) if i.get('tag')==current),None)
+    for net in nets:
+        if same and same.get('listen_port')==port and net in networks(same): continue
+        if port in (occupied[net] if occupied is not None else listener_ports(net)): return False
+    return True
+
+def choose_port(cfg,nets,current=None):
+    old=next((i.get('listen_port') for i in cfg['inbounds'] if i.get('tag')==current),None)
+    while True:
+        s=ask('监听端口（回车%s）: ' % ('保持 %d'%old if old else '随机可用端口'))
+        try:
+            if not s and old: return old
+            occupied={n:listener_ports(n) for n in nets}
+            if not s:
+                for _ in range(500):
+                    p=10000+secrets.randbelow(50001)
+                    if port_available(cfg,p,nets,current,occupied): return p
+                raise Abort('没有找到可用随机端口')
+            p=port_number(s)
+            if port_available(cfg,p,nets,current,occupied): return p
+            raise Abort('该端口已被同类传输协议占用')
+        except Abort as e: warn(e)
+
+def fetch_json():
+    body=output(['curl','-fsSL','--retry','3','--connect-timeout','10','--max-time','40',RELEASE_API])
+    try: return json.loads(body)
+    except ValueError as e: raise Abort('GitHub API 返回非 JSON') from e
+
+def release_version(release):
+    tag=release.get('tag_name','')
+    if release.get('draft') is not False or release.get('prerelease') is not False or not re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+',tag): raise Abort('拒绝非正式稳定版')
+    version=tuple(map(int,tag[1:].split('.')))
+    if version<MIN_VERSION: raise Abort('需要 sing-box 1.14.0 或更新稳定版')
+    return version
+
+def installed_version(binary):
+    if not binary.exists(): return None
+    s=output([binary,'version']); m=re.search(r'^sing-box version ([0-9]+)\.([0-9]+)\.([0-9]+)(?:\s|$)',s,re.M)
+    return tuple(map(int,m.groups())) if m else None
+
+def release_asset(release, family, machine):
+    arch={'x86_64':'amd64','amd64':'amd64','aarch64':'arm64','arm64':'arm64'}.get(machine)
+    if not arch: raise Abort('当前审核版仅支持 amd64 / arm64')
+    v='.'.join(map(str,release_version(release)))
+    # Official musl build is static; also avoids glibc version constraints on old RPM systems.
+    suffix='-musl'
+    if family!='alpine':
+        libc,ver=platform.libc_ver()
+        try: glibc_ok=libc=='glibc' and tuple(map(int,ver.split('.')[:2])) >= (2,31)
+        except ValueError: glibc_ok=False
+        if glibc_ok: suffix='-glibc'
+    name='sing-box-%s-linux-%s%s.tar.gz'%(v,arch,suffix)
+    asset=next((a for a in release.get('assets',[]) if a.get('name')==name),None)
+    if not asset or not re.fullmatch(r'sha256:[a-fA-F0-9]{64}',asset.get('digest') or ''): raise Abort('未找到带 SHA256 的官方兼容发行文件: '+name)
+    expected='https://github.com/SagerNet/sing-box/releases/download/v%s/%s'%(v,name)
+    if asset.get('browser_download_url')!=expected: raise Abort('发行文件 URL 异常')
+    return asset
+
+def download_core(directory):
+    release=fetch_json(); ver=release_version(release)
+    if ver[:2]!=(1,14) and not yes('发现尚未验证的版本 %s，仍要尝试配置校验？'%('.'.join(map(str,ver)))): raise Abort('已取消跨版本升级')
+    oldbin=BIN if BIN.exists() else pathlib.Path('/usr/bin/sing-box')
+    oldver=installed_version(oldbin)
+    if oldver and ver<oldver: raise Abort('最新稳定版低于当前内核，拒绝自动降级')
+    asset=release_asset(release,FAMILY,platform.machine()); archive=directory/asset['name']; candidate=directory/'sing-box'
+    log('下载稳定版 v%s (%s)'%('.'.join(map(str,ver)),asset['name']))
+    run(['curl','-fL','--retry','3','--connect-timeout','10','--max-time','240','-o',archive,asset['browser_download_url']])
+    h=hashlib.sha256()
+    with archive.open('rb') as f:
+        for block in iter(lambda:f.read(1024*1024),b''): h.update(block)
+    if h.hexdigest()!=asset['digest'].split(':',1)[1].lower(): raise Abort('SHA256 校验失败')
+    # Never extract paths or symlinks from the archive.
+    with tarfile.open(str(archive),'r:gz') as tf:
+        matches=[m for m in tf.getmembers() if pathlib.PurePosixPath(m.name).name=='sing-box' and m.isfile()]
+        if len(matches)!=1 or not 0<matches[0].size<200*1024*1024: raise Abort('发行压缩包结构异常')
+        with tf.extractfile(matches[0]) as src, candidate.open('wb') as dst: shutil.copyfileobj(src,dst)
+    candidate.chmod(0o700)
+    if installed_version(candidate)!=ver: raise Abort('下载内核版本不一致')
+    return candidate
+
+def svc(*args, check=True, quiet=False):
+    if FAMILY=='alpine': return run(['rc-service','sing-box',*args],check=check,quiet=quiet)
+    return run(['systemctl',*args,'sing-box'],check=check,quiet=quiet)
+
+def active():
+    return svc('status' if FAMILY=='alpine' else 'is-active',check=False,quiet=True).returncode==0
+
+def enabled():
+    if FAMILY=='alpine': return run(['rc-update','show','default'],capture=True,check=False).stdout.decode().split().count('sing-box')>0
+    return svc('is-enabled',check=False,quiet=True).returncode==0
+
+def enable(flag):
+    if FAMILY=='alpine': run(['rc-update','add' if flag else 'del','sing-box','default'])
+    else: svc('enable' if flag else 'disable')
+
+def reload_units():
+    if FAMILY!='alpine': run(['systemctl','daemon-reload'])
+
+def health():
+    for _ in range(3):
+        time.sleep(1)
+        if not active(): raise Abort('服务未持续运行，请检查日志')
+
+def check_config(binary, candidate):
+    run([binary,'check','-c',candidate])
+
+def make_backup(label, full=True):
+    BACKUPS.mkdir(parents=True,exist_ok=True); BACKUPS.chmod(0o700)
+    folder=pathlib.Path(tempfile.mkdtemp(prefix=label+'-',dir=str(BACKUPS)))
+    items=[(CONFIG,'config.json'),(META,'metadata.json')]
+    if full: items.extend([(BIN,'sing-box'),(UNIT,'service'),(PANEL,'sb')])
+    for p,n in items:
+        if p.exists(): shutil.copy2(str(p),str(folder/n)); (folder/n).chmod(0o700 if n in ('sing-box','sb') else 0o600)
+    log('备份位置: '+str(folder))
+    return folder
+
+def restore_file(folder,name,dest,mode):
+    src=folder/name
+    if src.exists(): atomic_copy(src,dest,mode)
+    elif dest.exists(): dest.unlink()
+
+def service_definition():
+    if FAMILY=='alpine':
+        return ('#!/sbin/openrc-run\nname="sing-box"\ncommand="%s"\ncommand_args="run -c %s"\nsupervisor=supervise-daemon\npidfile="/run/${RC_SVCNAME}.pid"\noutput_log="/var/log/sing-box.log"\nerror_log="/var/log/sing-box.err"\ndepend() { need net; after firewall; }\n'% (BIN,CONFIG)).encode()
+    return ('[Unit]\nDescription=Sing-box Proxy Server (singbox-sh)\nAfter=network-online.target nss-lookup.target\nWants=network-online.target\n[Service]\nType=simple\nUser=root\nWorkingDirectory=%s\nExecStart=%s run -c %s\nRestart=on-failure\nRestartSec=5s\nLimitNOFILE=1048576\n[Install]\nWantedBy=multi-user.target\n'%(ROOT,BIN,CONFIG)).encode()
+
+def panel_bytes():
+    # A generated relay installer may contain the SS payload; strip it before installing sb.
+    if SOURCE.is_file():
+        src=SOURCE.read_bytes()
+    else:
+        # Process substitution supplies a non-seekable script. Rebuild the same launcher.
+        src=LAUNCHER.encode()+pathlib.Path(sys.argv[0]).read_bytes()+b'PY_ENGINE\npython3 "$engine" "$0" "$@"\n'
+    src=re.sub(br'^export SB_RELAY_PAYLOAD=.*\n',b'',src,flags=re.M)
+    if not src.startswith(b'#!/usr/bin/env bash') or b'PY_ENGINE' not in src: raise Abort('请先保存脚本文件，再运行 bash 文件名，不支持直接管道安装')
+    return src
+
+def install_transaction(cfg, meta, binary, fresh=False):
+    ROOT.mkdir(parents=True,exist_ok=True); candidate=temp_file(ROOT)
+    try:
+        atomic_json(candidate,cfg); check_config(binary,candidate)
+        panel=panel_bytes(); folder=make_backup('deploy')
+        was_active,was_enabled=active(),enabled()
+        # Existing user-supplied service definitions outside the original project's shape are not silently replaced.
+        if UNIT.is_symlink(): raise Abort('服务文件为符号链接，请先人工确认迁移')
+        if UNIT.exists() and not BIN.exists():
+            service=UNIT.read_text(errors='replace')
+            if '/usr/bin/sing-box' not in service or str(CONFIG) not in service: raise Abort('检测到非原项目服务文件，拒绝自动覆盖')
+        if FAMILY!='alpine' and pathlib.Path('/etc/systemd/system/sing-box.service.d').exists():
+            raise Abort('发现 systemd 自定义 drop-in，请先人工确认迁移')
+        try:
+            if was_active: svc('stop')
+            atomic_copy(binary,BIN,0o700)
+            os.replace(str(candidate),str(CONFIG)); atomic_json(META,meta)
+            atomic_bytes(UNIT,service_definition(),0o755 if FAMILY=='alpine' else 0o644)
+            reload_units(); svc('start'); health()
+            atomic_bytes(PANEL,panel,0o700)
+            if fresh or was_enabled: enable(True)
+            if not fresh and not was_active: svc('stop')
+        except (Exception,KeyboardInterrupt):
+            warn('部署失败，尝试恢复旧内核、配置、面板及服务')
+            svc('stop',check=False,quiet=True)
+            try:
+                if fresh and not was_enabled: enable(False)
+            except Abort: warn('取消开机自启失败，请人工检查')
+            for n,p,m in [('sing-box',BIN,0o700),('config.json',CONFIG,0o600),('metadata.json',META,0o600),('service',UNIT,0o755 if FAMILY=='alpine' else 0o644),('sb',PANEL,0o700)]: restore_file(folder,n,p,m)
+            reload_units()
+            if was_active:
+                svc('start'); health()
+            raise
+    finally:
+        if candidate.exists(): candidate.unlink()
+
+def apply_config(cfg, meta=None):
+    candidate=temp_file(ROOT); binary=BIN
+    try:
+        atomic_json(candidate,cfg); check_config(binary,candidate)
+        folder=make_backup('config',full=False); was_active=active()
+        try:
+            os.replace(str(candidate),str(CONFIG))
+            if meta is not None: atomic_json(META,meta)
+            svc('restart' if was_active else 'start'); health()
+            if not was_active: svc('stop')
+        except (Exception,KeyboardInterrupt):
+            warn('配置应用失败，恢复旧配置: '+str(folder))
+            restore_file(folder,'config.json',CONFIG,0o600); restore_file(folder,'metadata.json',META,0o600)
+            if was_active: svc('restart'); health()
+            else: svc('stop',check=False,quiet=True)
+            raise
+        log('配置已校验并应用')
+    finally:
+        if candidate.exists(): candidate.unlink()
+
+def get_host():
+    try: default=valid_host(output(['curl','-fsSL','--connect-timeout','4','--max-time','8','https://api.ipify.org']))
+    except Abort: default=''
+    while True:
+        s=ask('节点连接 IP 或 DDNS 域名%s: '%('（默认 '+default+'）' if default else ''),default)
+        try: return valid_host(s)
+        except Abort as e: warn(e)
+
+def legacy_values():
+    result={}
+    p=ROOT/'.config_cache'
+    if p.exists():
+        for line in p.read_text(errors='replace').splitlines():
+            k,sep,v=line.partition('=')
+            if sep and re.fullmatch(r'[A-Z_]+',k): result[k]=v
+    return result
+
+def meta_for_old(cfg):
+    cache=legacy_values(); host=cache.get('CUSTOM_IP') or ''
+    if host:
+        try: host=valid_host(host)
+        except Abort: host=''
+    if not host: host=get_host()
+    suffix=''; names=pathlib.Path('/root/node_names.txt')
+    if names.exists(): suffix=names.read_text(errors='replace').strip()
+    relay_links={}
+    relay=ROOT/'relay_uri.txt'
+    if relay.exists():
+        for line in relay.read_text(errors='replace').splitlines():
+            try:
+                p=url.urlsplit(line.strip()); q=url.parse_qs(p.query)
+                if p.scheme=='vless' and p.username and p.hostname and p.port: relay_links[(p.username,p.port)]={'host':p.hostname,'name':decode_pct(p.fragment),'public_key':q.get('pbk',[''])[0]}
+            except (ValueError,Abort): continue
+    nodes={}
+    for i in cfg['inbounds']:
+        tag=i['tag']; t=i['type']; legacy_label={'shadowsocks':'ss','hysteria2':'hy2','tuic':'tuic','vless':'reality'}.get(t,tag)
+        n={'host':host,'name':legacy_label+suffix}
+        if t=='vless':
+            u=(i.get('users') or [{}])[0].get('uuid')
+            if (u,i.get('listen_port')) in relay_links: n.update(relay_links[(u,i['listen_port'])])
+            n['public_key']=reality_public(i['tls']['reality']['private_key'])
+        if t in TLS_TYPES:
+            tls=i.get('tls',{}); n['sni']=tls.get('server_name') or cache.get('TLS_SNI') or 'www.bing.com'; n['self_signed']=cert_self_signed(tls.get('certificate_path'))
+        nodes[tag]=n
+    return {'schema':2,'nodes':nodes}
+
+def reality_public(private):
+    key=unb64(private)
+    if len(key)!=32: raise Abort('Reality 私钥长度无效')
+    # PKCS#8 X25519 raw 32-byte private key; derive public key without rotating credentials.
+    pkcs8=bytes.fromhex('302e020100300506032b656e04220420')+key
+    der=run(['openssl','pkey','-inform','DER','-pubout','-outform','DER'],capture=True,data=pkcs8).stdout
+    prefix=bytes.fromhex('302a300506032b656e032100')
+    if not der.startswith(prefix) or len(der)!=len(prefix)+32: raise Abort('无法导出 Reality 公钥')
+    return b64(der[len(prefix):])
+
+def cert_self_signed(path):
+    if not path: return False
+    text=output(['openssl','x509','-in',path,'-noout','-subject','-issuer','-nameopt','RFC2253'])
+    parts={k.strip():v.strip() for k,v in (line.split('=',1) for line in text.splitlines() if '=' in line)}
+    return bool(parts.get('subject')) and parts.get('subject')==parts.get('issuer')
+
+def tls_fields(tag,host,typ):
+    while True:
+        sni=ask('证书域名 / IP（默认 '+host+'）: ',host)
+        try: sni=valid_host(sni); break
+        except Abort as e: warn(e)
+    mode=ask('TLS 证书：1) 自签证书  2) 用户提供证书 [2]: ','2')
+    if mode not in ('1','2'): raise Abort('未知证书方式')
+    if mode=='1':
+        if typ=='naive' and not yes('NaiveProxy 自签证书仅建议实验使用，客户端须导入证书信任，继续？'): raise Abort('已取消')
+        certdir=ROOT/'certs-v2'; certdir.mkdir(parents=True,exist_ok=True)
+        folder=pathlib.Path(tempfile.mkdtemp(prefix=tag+'-',dir=str(certdir)))
+        cert=folder/'fullchain.pem'; key=folder/'privkey.pem'; cnf=folder/'openssl.cnf'
+        try: ipaddress.ip_address(sni); san='IP:'+sni
+        except ValueError: san='DNS:'+sni
+        cnf.write_text('[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n[dn]\nCN='+sni+'\n[ext]\nsubjectAltName='+san+'\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n')
+        run(['openssl','req','-x509','-newkey','rsa:2048','-nodes','-days','365','-keyout',key,'-out',cert,'-config',cnf],capture=True); cnf.unlink()
+        selfsigned=True
+    else:
+        cert=pathlib.Path(ask('证书完整链 PEM 的绝对路径: ')); key=pathlib.Path(ask('私钥 PEM 的绝对路径: '))
+        if not cert.is_absolute() or not key.is_absolute() or not cert.is_file() or not key.is_file(): raise Abort('证书或私钥文件不存在')
+        selfsigned=cert_self_signed(cert)
+        if selfsigned and typ=='naive' and not yes('该证书为自签证书，只建议实验使用，继续？'): raise Abort('已取消')
+    run(['openssl','x509','-in',cert,'-checkend','0','-noout'])
+    a=output(['openssl','x509','-in',cert,'-pubkey','-noout']); b=output(['openssl','pkey','-in',key,'-passin','pass:','-pubout'])
+    if a!=b: raise Abort('证书和私钥不匹配')
+    # OpenSSL x509 -checkhost/-checkip output is checked explicitly (older versions lack the flag).
+    try: ipaddress.ip_address(sni); checkflag='-checkip'
+    except ValueError: checkflag='-checkhost'
+    match=output(['openssl','x509','-in',cert,'-noout',checkflag,sni])
+    if 'does match certificate' not in match: raise Abort('证书与所选域名/IP 不匹配（需要支持 checkhost 的 OpenSSL）')
+    tls={'enabled':True,'server_name':sni,'certificate_path':str(cert),'key_path':str(key)}
+    if typ in ('hysteria2','tuic'): tls['alpn']=['h3']
+    return tls,{'sni':sni,'self_signed':selfsigned}
+
+def choose_protocols(multi=True):
+    for idx,(_,n,_) in enumerate(PROTOCOLS,1): print('%d) %s'%(idx,n))
+    vals=ask('请选择协议编号%s: '%('（空格分隔多选）' if multi else '')).split()
+    if not vals or any(not v.isdigit() or not 1<=int(v)<=len(PROTOCOLS) for v in vals) or (not multi and len(vals)!=1): raise Abort('协议选项无效')
+    return [PROTOCOLS[i-1] for i in dict.fromkeys(map(int,vals))]
+
+def create_inbound(cfg, meta, proto, binary, host, name):
+    typ,label,stem=proto; tag=new_tag(cfg,stem); i={'type':typ,'tag':tag,'listen':'::'}
+    n={'host':host,'name':name or label+'-'+tag}
+    if typ=='naive':
+        network=ask('Naive 监听：1) HTTP/2(TCP)  2) QUIC(UDP)  3) 两者 [1]: ','1')
+        if network not in ('1','2','3'): raise Abort('网络类型无效')
+        if network!='3': i['network']='tcp' if network=='1' else 'udp'
+    envkey={'shadowsocks':'SS','hysteria2':'HY2','tuic':'TUIC','vless':'REALITY','anytls':'ANYTLS','snell':'SNELL','naive':'NAIVE','trojan':'TROJAN'}[typ]
+    override=os.environ.get('SINGBOX_PORT_'+envkey) if tag==stem else None
+    if override:
+        i['listen_port']=port_number(override)
+        if not port_available(cfg,i['listen_port'],networks(i)): raise Abort('环境变量指定端口已占用: '+str(i['listen_port']))
+    else: i['listen_port']=choose_port(cfg,networks(i))
+    password=secrets.token_urlsafe(24)
+    if typ=='shadowsocks':
+        method=ask('SS 加密：1) 2022-blake3-aes-128-gcm  2) aes-128-gcm [1]: ','1')
+        if method not in ('1','2'): raise Abort('加密方法无效')
+        i.update(method='2022-blake3-aes-128-gcm' if method=='1' else 'aes-128-gcm',password=base64.b64encode(secrets.token_bytes(16)).decode() if method=='1' else password)
+    elif typ=='vless':
+        sni=valid_host(ask('Reality SNI [addons.mozilla.org]: ','addons.mozilla.org'))
+        keys=output([binary,'generate','reality-keypair']); fields={}
+        for line in keys.splitlines():
+            parts=line.split()
+            if len(parts)>=2: fields[parts[0].rstrip(':')]=parts[-1]
+        private=fields.get('PrivateKey',''); public=fields.get('PublicKey','')
+        if not private or not public or reality_public(private)!=public.rstrip('='): raise Abort('Reality 密钥生成失败')
+        sid=secrets.token_hex(8)
+        i['users']=[{'uuid':str(uuid.uuid4()),'flow':'xtls-rprx-vision'}]
+        i['tls']={'enabled':True,'server_name':sni,'reality':{'enabled':True,'handshake':{'server':sni,'server_port':443},'private_key':private,'short_id':[sid]}}
+        n.update(public_key=public,sni=sni)
+    elif typ=='snell':
+        version=ask('Snell 入站版本：5（兼容 v4 客户端）/ 6 [6]: ','6')
+        if version not in ('5','6'): raise Abort('Snell 版本不支持')
+        i.update(version=int(version),psk=password)
+    else:
+        if typ=='tuic': i['users']=[{'uuid':str(uuid.uuid4()),'password':password}]; i['congestion_control']='bbr'
+        elif typ=='naive': i['users']=[{'username':'sb-'+secrets.token_hex(4),'password':password}]
+        else: i['users']=[{'password':password}]
+        i['tls'],tmeta=tls_fields(tag,host,typ); n.update(tmeta)
+    cfg['inbounds'].append(i); meta.setdefault('nodes',{})[tag]=n
+    return tag
+
+def quote(v): return url.quote(str(v),safe='')
+def node_links(i,n):
+    host=n['host']; h=host_uri(host); port=i['listen_port']; tag=i['tag']; label=quote(n.get('name',tag)); typ=i['type']; tls=i.get('tls',{}); users=i.get('users') or [{}]; u=users[0]; q=url.urlencode
+    sni=tls.get('server_name') or n.get('sni') or host
+    insecure='1' if n.get('self_signed') else '0'
+    if typ=='shadowsocks':
+        raw=i['method']+':'+i['password']; plain=quote(raw); standard=b64(raw.encode());
+        links=['ss://%s@%s:%s#%s'%(plain,h,port,label),'ss://%s@%s:%s#%s'%(standard,h,port,label)]
+        if i['method'].startswith('2022-'): links.insert(0,'ss://%s:%s@%s:%s#%s'%(quote(i['method']),quote(i['password']),h,port,label))
+        return links
+    if typ=='vless':
+        r=tls.get('reality',{}); pub=reality_public(r['private_key'])
+        return ['vless://%s@%s:%s?%s#%s'%(u['uuid'],h,port,q({'encryption':'none','flow':u.get('flow',''),'security':'reality','sni':sni,'fp':'chrome','pbk':pub,'sid':r['short_id'][0]}),label)]
+    if typ=='hysteria2': return ['hy2://%s@%s:%s/?%s#%s'%(quote(u['password']),h,port,q({'sni':sni,'alpn':'h3','insecure':insecure}),label)]
+    if typ=='tuic': return ['tuic://%s:%s@%s:%s/?%s#%s'%(u['uuid'],quote(u['password']),h,port,q({'congestion_control':i.get('congestion_control','bbr'),'alpn':'h3','sni':sni,'insecure':insecure}),label)]
+    if typ in ('anytls','trojan'):
+        query={'sni':sni,'security':'tls','insecure':insecure,'allowInsecure':insecure}
+        return ['%s://%s@%s:%s?%s#%s'%(typ,quote(u['password']),h,port,q(query),label)]
+    if typ=='snell':
+        v=4 if i['version']==5 else 6
+        return ['Snell 客户端参数（无通用 URI）: '+json.dumps({'type':'snell','server':host,'server_port':port,'version':v,'psk':i['psk']},ensure_ascii=False)]
+    if typ=='naive':
+        client={'type':'naive','server':host,'server_port':port,'username':u['username'],'password':u['password'],'quic':i.get('network')=='udp','tls':{'enabled':True,'server_name':sni}}
+        if n.get('self_signed'):
+            # Naive outbound does not accept generic insecure; trust the specific certificate.
+            p=pathlib.Path(tls['certificate_path']); client['tls']['certificate']=p.read_text().splitlines()
+        out=['NaiveProxy 客户端参数: '+json.dumps(client,ensure_ascii=False)]
+        if not n.get('self_signed') and host==sni:
+            schemes=['naive+https','naive+quic'] if not i.get('network') else ['naive+quic' if i['network']=='udp' else 'naive+https']
+            out.extend('%s://%s:%s@%s:%s#%s'%(s,quote(u['username']),quote(u['password']),h,port,label) for s in schemes)
+        elif n.get('self_signed'): out.append('自签证书请复制到客户端信任配置；不要使用忽略验证方式。')
+        else: out.append('连接地址与证书域名不同，请使用带 server_name 的客户端参数。')
+        return out
+    return ['未集成该入站的分享格式: '+tag]
+
+def show_nodes(cfg,meta):
+    for i in cfg['inbounds']:
+        print('\n=== %s (%s) ==='%(i['tag'],NAMES.get(i['type'],i['type'])))
+        n=meta.get('nodes',{}).get(i['tag'])
+        if not n: warn('缺少该节点元数据，请使用原客户端参数'); continue
+        try:
+            for link in node_links(i,n): print(link)
+        except (KeyError,Abort,OSError) as e: warn('无法生成此节点链接: '+str(e))
+
+def choose_item(items,title,labels=None,multi=False):
+    if not items: raise Abort('没有可选项目')
+    print(title)
+    for k,item in enumerate(items,1): print('%d) %s'%(k,labels(item) if labels else item))
+    vals=ask('请输入编号%s，0 返回: '%('（空格分隔多选）' if multi else '')).split()
+    if vals==['0']: raise Abort('已取消')
+    if not vals or any(not v.isdigit() or not 1<=int(v)<=len(items) for v in vals) or (not multi and len(vals)!=1): raise Abort('无效选项')
+    result=[items[i-1] for i in dict.fromkeys(map(int,vals))]
+    return result if multi else result[0]
+
+def select_out(cfg,exclude=None): return choose_item([o for o in cfg['outbounds'] if o['tag']!=exclude],'选择目标出站',lambda o:'%s (%s)'%(o['tag'],o['type']))['tag']
+def select_in(cfg,multi=False): return choose_item(cfg['inbounds'],'选择入站',lambda i:'%s (%s:%s)'%(i['tag'],i['type'],i.get('listen_port')),multi)
+
+def confirm_custom(cfg):
+    if nonplain_route_warning(cfg) and not yes('存在自定义路由，前面的匹配规则可能优先于脚本绑定，保留这些规则并继续？'): raise Abort('已取消')
+
+def route_manage():
+    while True:
+        cfg=migrate_config(read_json(CONFIG)); meta=read_json(META)
+        print('\n========== 路由管理 ==========\n1) 查看绑定\n2) 添加 SS 出站\n3) 修改 SS 出站\n4) 删除出站\n5) 绑定/修改单个入站\n6) 批量绑定入站\n7) 解除绑定（恢复直连）\n8) 新增线路机入站并绑定出站\n9) 单条线路更换落地机 SS 链接\n0) 返回')
+        opt=ask('请选择: ')
+        if opt=='0': return
+        try:
+            if opt=='1':
+                print('入站标签\t协议\t端口\t脚本绑定/默认出站')
+                for i in cfg['inbounds']: print('%s\t%s\t%s\t%s'%(i['tag'],i['type'],i.get('listen_port','-'),bound_target(cfg,i['tag'])))
+                if nonplain_route_warning(cfg): warn('存在自定义规则，实际流量可能匹配其他出站')
+            elif opt=='2':
+                tag=new_tag(cfg,'landing-out'); cfg['outbounds'].append(parse_ss_link(ask('落地机 SS 链接: '),tag)); apply_config(cfg)
+            elif opt=='3':
+                old=choose_item([o for o in cfg['outbounds'] if o['type']=='shadowsocks'],'选择要修改的 SS 出站',lambda o:o['tag']+' '+o.get('server',''))
+                uses=[i['tag'] for i in cfg['inbounds'] if bound_target(cfg,i['tag'])==old['tag']]
+                if not yes('修改出站将影响其所有绑定入站 (%s)，仅修改单条线路请先新增出站后重新绑定。继续？'%(', '.join(uses) or '无')): continue
+                new=parse_ss_link(ask('新的 SS 链接: '),old['tag']); cfg['outbounds']=[{**o,**new} if o['tag']==old['tag'] else o for o in cfg['outbounds']]; apply_config(cfg)
+            elif opt=='4':
+                tag=select_out(cfg,direct_tag(cfg)); replacement=select_out(cfg,tag)
+                if yes('删除 %s，相关入站及默认路由迁移到 %s，不删除入站，确认？'%(tag,replacement)): apply_config(delete_outbound_config(cfg,tag,replacement))
+            elif opt in ('5','6','7'):
+                confirm_custom(cfg); selected=select_in(cfg,multi=opt!='5'); selected=selected if isinstance(selected,list) else [selected]
+                target=direct_tag(cfg) if opt=='7' else select_out(cfg)
+                apply_config(bind_config(cfg,[i['tag'] for i in selected],target))
+            elif opt=='8':
+                confirm_custom(cfg); proto=choose_protocols(False)[0]; host=get_host(); name=ask('节点名称（可空）: '); target=select_out(cfg)
+                tag=create_inbound(cfg,meta,proto,BIN,host,name); cfg=bind_config(cfg,[tag],target); apply_config(cfg,meta); show_nodes({'inbounds':[next(i for i in cfg['inbounds'] if i['tag']==tag)]},meta)
+            elif opt=='9':
+                confirm_custom(cfg); inbound=select_in(cfg); tag=new_tag(cfg,'landing-out')
+                cfg['outbounds'].append(parse_ss_link(ask('该线路新的落地机 SS 链接: '),tag))
+                apply_config(bind_config(cfg,[inbound['tag']],tag))
+                log('仅该入站已切换；原共享出站保留')
+            else: warn('无效选项')
+        except (Abort,ValueError,OSError,KeyError) as e: warn(e)
+
+def generate_relay(cfg,meta):
+    if not any(i['type']=='shadowsocks' for i in cfg['inbounds']):
+        if not yes('本机未部署 SS，是否新增 SS 入站并绑定直连作为落地机？'): return
+        cfg=copy.deepcopy(cfg); meta=copy.deepcopy(meta)
+        tag=create_inbound(cfg,meta,PROTOCOLS[0],BIN,get_host(),ask('SS 节点名称（可空）: '))
+        cfg=bind_config(cfg,[tag],direct_tag(cfg)); apply_config(cfg,meta)
+    i=choose_item([i for i in cfg['inbounds'] if i['type']=='shadowsocks'],'选择作为落地机的 SS 入站',lambda i:i['tag'])
+    if bound_target(cfg,i['tag'])!=direct_tag(cfg):
+        if not yes('此 SS 入站并非直连，生成的线路机可能形成额外中转，请确认不存在路由环路，继续？'): return
+    n=meta['nodes'][i['tag']]
+    outbound={'type':'shadowsocks','tag':'landing-out','server':n['host'],'server_port':i['listen_port'],'method':i['method'],'password':i['password']}
+    body=panel_bytes().split(b'\n',1)
+    payload=b64(json.dumps(outbound).encode())
+    content=body[0]+b'\nexport SB_RELAY_PAYLOAD='+shlex.quote(payload).encode()+b'\n'+body[1]
+    fd, filename=tempfile.mkstemp(prefix='relay-install-',suffix='.sh',dir=str(ROOT)); os.close(fd)
+    path=pathlib.Path(filename)
+    atomic_bytes(path,content,0o600)
+    run(['bash','-n',path]); log('线路机脚本已生成: '+str(path)); warn('含落地机密码，请安全传输后在线路机运行 bash 文件名；勿公开上传。')
+    if yes('是否在终端显示脚本内容（含密码）？'): print(path.read_text())
+
+def edit_config():
+    candidate=temp_file(ROOT,'edit-')
+    try:
+        shutil.copyfile(str(CONFIG),str(candidate)); editor=shlex.split(os.environ.get('EDITOR','nano' if shutil.which('nano') else 'vi'))
+        run(editor+[candidate]); cfg=migrate_config(read_json(candidate)); apply_config(cfg)
+    finally:
+        if candidate.exists(): candidate.unlink()
+
+def update_core():
+    cfg=migrate_config(read_json(CONFIG)); meta=read_json(META)
+    with tempfile.TemporaryDirectory(prefix='singbox-core-') as td:
+        binary=download_core(pathlib.Path(td)); install_transaction(cfg,meta,binary)
+    log('稳定版更新完成')
+
+def uninstall():
+    if not yes('卸载脚本管理的 sing-box 内核、服务与 sb 面板，保留配置和备份？'): return False
+    folder=make_backup('uninstall'); svc('stop'); enable(False)
+    for p in (UNIT,PANEL,BIN):
+        if p.exists(): p.unlink()
+    reload_units(); log('已卸载；配置与备份保留在 '+str(ROOT)); return True
+
+def menu():
+    while True:
+        cfg=read_json(CONFIG); meta=read_json(META)
+        print('\n========== Sing-box 管理面板 (sb) ==========')
+        actions=[('查看协议链接',lambda:show_nodes(cfg,meta)),('查看配置文件路径',lambda:print(CONFIG)),('编辑配置文件',edit_config)]
+        for inbound in cfg['inbounds']:
+            if inbound['type'] not in NAMES: continue
+            tag=inbound['tag']
+            def reset(tag=tag):
+                c=read_json(CONFIG); i=next(x for x in c['inbounds'] if x['tag']==tag); i['listen_port']=choose_port(c,networks(i),tag); apply_config(c); show_nodes({'inbounds':[i]},read_json(META))
+            actions.append(('重置 %s 端口 (%s)'%(NAMES[inbound['type']],tag),reset))
+        actions.extend([('启动服务',lambda:svc('start')),('停止服务',lambda:svc('stop')),('重启服务',lambda:svc('restart')),('查看状态',lambda:svc('status',check=False)),('更新 sing-box',update_core),('路由管理',route_manage),('生成线路机脚本(出口为本机 SS)',lambda:generate_relay(cfg,meta)),('卸载 sing-box',uninstall)])
+        for k,(label,_) in enumerate(actions,1): print('%d) %s'%(k,label))
+        print('0) 退出')
+        opt=ask('请输入选项: ')
+        if opt=='0': return
+        if not opt.isdigit() or not 1<=int(opt)<=len(actions): warn('无效选项'); continue
+        try:
+            if actions[int(opt)-1][1]() is True: return
+        except (Abort,ValueError,OSError,KeyError) as e: warn(e)
+
+def deploy():
+    if CONFIG.is_symlink(): raise Abort('配置文件是符号链接，拒绝自动替换，请先人工确认')
+    if CONFIG.exists():
+        if META.exists() and BIN.exists():
+            log('已部署 V2.0，进入管理面板'); menu(); return
+        if META.exists() and not BIN.exists():
+            if not yes('检测到保留的 V2.0 配置，使用原节点信息重新安装？'): return
+            cfg=migrate_config(read_json(CONFIG)); meta=read_json(META)
+            with tempfile.TemporaryDirectory(prefix='singbox-core-') as td:
+                core=download_core(pathlib.Path(td)); install_transaction(cfg,meta,core,fresh=not UNIT.exists())
+            log('重新安装完成，节点信息保留'); show_nodes(cfg,meta); return
+        if not yes('检测到旧版配置：保留节点凭据、端口、证书及路由并迁移？（不重新部署）'): return
+        cfg=migrate_config(read_json(CONFIG)); meta=meta_for_old(cfg)
+        with tempfile.TemporaryDirectory(prefix='singbox-core-') as td:
+            core=download_core(pathlib.Path(td)); install_transaction(cfg,meta,core)
+        log('旧版迁移完成，原有节点凭据未重新生成'); show_nodes(cfg,meta); return
+    # Refuse to overwrite an existing service without a configuration.
+    if UNIT.exists() or active(): raise Abort('存在 sing-box 服务但无预期配置，请人工检查')
+    payload=os.environ.get('SB_RELAY_PAYLOAD','')
+    print('========== Sing-box 多协议一键部署 ==========' )
+    mode='2' if payload else ask('1) 落地机部署\n2) 线路机部署\n0) 退出\n请选择: ')
+    if mode=='0': return
+    if mode not in ('1','2'): raise Abort('无效安装模式')
+    protos=choose_protocols(); host=get_host(); name=ask('节点名称后缀（可空）: ')
+    cfg=base_config(); meta={'schema':2,'nodes':{}}
+    if mode=='2':
+        if payload:
+            embedded=json.loads(unb64(payload).decode()); link='ss://'+quote(embedded['method']+':'+embedded['password'])+'@'+host_uri(embedded['server'])+':'+str(embedded['server_port']); out=parse_ss_link(link,'landing-out')
+        else: out=parse_ss_link(ask('落地机 SS 链接: '),'landing-out')
+        cfg['outbounds'].append(out)
+    with tempfile.TemporaryDirectory(prefix='singbox-core-') as td:
+        core=download_core(pathlib.Path(td))
+        for p in protos:
+            label={'shadowsocks':'ss','hysteria2':'hy2','tuic':'tuic','vless':'reality'}.get(p[0],p[0])+('-'+name if name else '')
+            tag=create_inbound(cfg,meta,p,core,host,label)
+            if mode=='2': cfg=bind_config(cfg,[tag],'landing-out')
+        install_transaction(cfg,meta,core,fresh=True)
+    log('部署完成；输入 sb 管理'); show_nodes(cfg,meta)
+
+class SelfTests(unittest.TestCase):
+    def test_migration_preserves(self):
+        old={'inbounds':[{'type':'vless','tag':'vless-in','listen_port':12345,'sniff':True,'users':[{'uuid':'unchanged'}],'tls':{'reality':{'private_key':'unchanged'}}}], 'outbounds':[{'type':'shadowsocks','tag':'landing-out','password':'p'}], 'route':{'rules':[{'inbound':'vless-in','outbound':'landing-out'}]}}
+        c=migrate_config(old); self.assertEqual(c['inbounds'][0]['users'],old['inbounds'][0]['users']); self.assertEqual(c['inbounds'][0]['tls'],old['inbounds'][0]['tls']); self.assertTrue(old['inbounds'][0]['sniff']); self.assertEqual(c['route']['rules'][0]['action'],'sniff'); self.assertEqual(c['route']['final'],'landing-out'); self.assertEqual(c,migrate_config(c))
+    def test_shared_binding(self):
+        c=base_config(); c['inbounds']=[{'type':'vless','tag':'a'},{'type':'tuic','tag':'b'}]; c['outbounds'].append({'type':'shadowsocks','tag':'land'}); c=bind_config(c,['a','b'],'land'); self.assertEqual(bound_target(c,'a'),'land'); self.assertEqual(bound_target(c,'b'),'land'); c=bind_config(c,['a'],'direct-out'); self.assertEqual(bound_target(c,'a'),'direct-out'); self.assertEqual(bound_target(c,'b'),'land'); c=delete_outbound_config(c,'land','direct-out'); self.assertEqual(len(c['inbounds']),2); self.assertEqual(bound_target(c,'b'),'direct-out')
+    def test_custom_rules_preserved(self):
+        c=base_config(); c['inbounds']=[{'tag':'a'}]; c['outbounds'].append({'type':'shadowsocks','tag':'land'}); custom={'domain_suffix':['example.com'],'action':'route','outbound':'land'}; c['route']['rules']=[custom]; d=bind_config(c,['a'],'direct-out'); self.assertEqual(d['route']['rules'][0],custom); self.assertRaises(Abort,delete_outbound_config,d,'land','direct-out')
+    def test_ss_links(self):
+        raw='aes-128-gcm:a+b/c=='; cases=['ss://'+quote(raw)+'@[2001:db8::1]:443#x','ss://'+b64(raw.encode())+'@example.org:443','ss://'+b64((raw+'@example.org:443').encode())];
+        for link in cases: self.assertEqual(parse_ss_link(link,'x')['password'],'a+b/c==')
+        self.assertRaises(Abort,parse_ss_link,'ss://bad@example.org:443','x')
+    def test_port(self):
+        c=base_config(); c['inbounds']=[{'tag':'a','type':'tuic','listen_port':4444}]; occupied={'tcp':set(),'udp':{4444,5555}}; self.assertTrue(port_available(c,4444,{'tcp'},occupied=occupied)); self.assertFalse(port_available(c,4444,{'udp'},occupied=occupied)); self.assertTrue(port_available(c,4444,{'udp'},'a',occupied)); self.assertFalse(port_available(c,5555,{'udp'},occupied=occupied)); self.assertRaises(Abort,port_number,'65536')
+    def test_release(self):
+        r={'tag_name':'v1.14.6','draft':False,'prerelease':False}; self.assertEqual(release_version(r),(1,14,6)); self.assertRaises(Abort,release_version,{**r,'prerelease':True}); self.assertRaises(Abort,release_version,{**r,'tag_name':'v1.15.0-alpha.1'})
+    def test_config_transaction_rollback(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=pathlib.Path(td); conf=root/'config.json'; meta=root/'meta.json'; backups=root/'backups'; fake=root/'binary'; unit=root/'service'; panel=root/'sb'
+            old=base_config(); old['inbounds']=[{'tag':'a'}]; atomic_json(conf,old); atomic_json(meta,{'old':True}); new=copy.deepcopy(old); new['inbounds'][0]['listen_port']=1234
+            with mock.patch.multiple(sys.modules[__name__],ROOT=root,CONFIG=conf,META=meta,BACKUPS=backups,BIN=fake,UNIT=unit,PANEL=panel), mock.patch.object(sys.modules[__name__],'check_config'), mock.patch.object(sys.modules[__name__],'active',return_value=True), mock.patch.object(sys.modules[__name__],'svc',side_effect=[Abort('模拟服务启动失败'),None]), mock.patch.object(sys.modules[__name__],'health'):
+                with self.assertRaises(Abort): apply_config(new,{'new':True})
+                self.assertEqual(read_json(conf),old); self.assertEqual(read_json(meta),{'old':True})
+    def test_invalid_candidate_no_change(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=pathlib.Path(td); conf=root/'config.json'; meta=root/'meta.json'; old=base_config(); atomic_json(conf,old)
+            with mock.patch.multiple(sys.modules[__name__],ROOT=root,CONFIG=conf,META=meta,BIN=root/'bin'), mock.patch.object(sys.modules[__name__],'check_config',side_effect=Abort('模拟非法配置')), mock.patch.object(sys.modules[__name__],'make_backup') as backup:
+                with self.assertRaises(Abort): apply_config({'invalid':True})
+                self.assertEqual(read_json(conf),old); backup.assert_not_called()
+    def test_rebuild_launcher(self):
+        with mock.patch.object(sys.modules[__name__],'SOURCE',pathlib.Path('/nonexistent/singbox-source')):
+            content=panel_bytes()
+        with tempfile.TemporaryDirectory() as td:
+            path=pathlib.Path(td)/'sb'; path.write_bytes(content); run(['bash','-n',path]); compile(content.split(b"<<'PY_ENGINE'\n",1)[1].rsplit(b'\nPY_ENGINE\n',1)[0],str(path),'exec')
+    def test_all_protocol_shapes(self):
+        c=base_config(); m={'nodes':{}}
+        key=b64(bytes.fromhex('77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a')); pub=reality_public(key)
+        prompts={'SS 加密':'1','Reality SNI':'example.org','Snell 入站':'6','Naive 监听':'3'}
+        def response(prompt, default=None): return next((v for k,v in prompts.items() if prompt.startswith(k)),default)
+        with mock.patch.object(sys.modules[__name__],'ask',side_effect=response), mock.patch.object(sys.modules[__name__],'choose_port',side_effect=range(20001,20009)), mock.patch.object(sys.modules[__name__],'output',return_value='PrivateKey: '+key+'\nPublicKey: '+pub), mock.patch.object(sys.modules[__name__],'tls_fields',return_value=({'enabled':True,'certificate_path':'/test/cert','key_path':'/test/key'}, {'self_signed':False,'sni':'example.org'})):
+            for proto in PROTOCOLS: create_inbound(c,m,proto,pathlib.Path('/fake/core'),'example.org','test')
+        self.assertEqual([i['type'] for i in c['inbounds']],[p[0] for p in PROTOCOLS]); self.assertEqual(len(m['nodes']),8); self.assertEqual(len({i['tag'] for i in c['inbounds']}),8)
+        self.assertEqual(len(unb64(c['inbounds'][0]['password'])),16); self.assertEqual(c['inbounds'][5]['version'],6); self.assertNotIn('network',c['inbounds'][6]); self.assertEqual(c['inbounds'][3]['tls']['reality']['private_key'],key)
+    def test_selfsigned_cert(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=pathlib.Path(td)
+            with mock.patch.object(sys.modules[__name__],'ROOT',root), mock.patch.object(sys.modules[__name__],'ask',side_effect=['example.org','1']):
+                tls,meta=tls_fields('test-in','example.org','anytls')
+            self.assertTrue(meta['self_signed']); self.assertTrue(cert_self_signed(tls['certificate_path'])); self.assertTrue(pathlib.Path(tls['key_path']).is_file())
+    def test_reality_public(self):
+        if not shutil.which('openssl'): self.skipTest('openssl unavailable')
+        self.assertEqual(reality_public(b64(bytes.fromhex('77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a'))),b64(bytes.fromhex('8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a')))
+
+def main():
+    if ARGS==['--self-test']:
+        suite=unittest.defaultTestLoader.loadTestsFromTestCase(SelfTests)
+        return 0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1
+    if ARGS: raise Abort('未知参数；使用 --help')
+    if os.geteuid()!=0: raise Abort('请以 root 运行')
+    lock=open('/run/singbox-sh-v2.lock','a')
+    try: fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    except BlockingIOError: raise Abort('另一个 singbox-sh 实例正在运行')
+    if SOURCE==PANEL:
+        if not CONFIG.exists() or not META.exists() or not BIN.exists(): raise Abort('缺少 V2.0 配置或内核，请运行安装脚本')
+        menu()
+    else: deploy()
+    return 0
+
+if __name__=='__main__':
+    try: sys.exit(main())
+    except (Abort, OSError, ValueError, KeyError, EOFError, KeyboardInterrupt) as e:
+        warn(str(e) or '操作中止'); sys.exit(1)
+PY_ENGINE
+python3 "$engine" "$0" "$@"
