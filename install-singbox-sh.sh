@@ -437,8 +437,9 @@ def install_transaction(cfg, meta, binary, fresh=False):
         # Existing user-supplied service definitions outside the original project's shape are not silently replaced.
         if UNIT.is_symlink(): raise Abort('服务文件为符号链接，请先人工确认迁移')
         if UNIT.exists() and not BIN.exists():
-            service=UNIT.read_text(errors='replace')
-            if '/usr/bin/sing-box' not in service or str(CONFIG) not in service: raise Abort('检测到非原项目服务文件，拒绝自动覆盖')
+            service=UNIT.read_bytes()
+            original_service=('/usr/bin/sing-box' in service.decode(errors='replace') and str(CONFIG) in service.decode(errors='replace'))
+            if service!=service_definition() and not original_service: raise Abort('检测到非原项目服务文件，拒绝自动覆盖')
         if FAMILY!='alpine' and pathlib.Path('/etc/systemd/system/sing-box.service.d').exists():
             raise Abort('发现 systemd 自定义 drop-in，请先人工确认迁移')
         try:
@@ -786,28 +787,44 @@ def menu():
             if actions[int(opt)-1][1]() is True: return
         except (Abort,ValueError,OSError,KeyError) as e: warn(e)
 
+def reuse_existing_nodes(prompt):
+    # Only these installation prompts treat N as a request for a fresh deployment.
+    while True:
+        answer=ask(prompt + '（N=全新安装，不沿用原节点） (y/N): ', 'n').lower()
+        if answer in ('y','n'): return answer=='y'
+        warn('请输入 y 或 n')
+
+
 def deploy():
     if CONFIG.is_symlink(): raise Abort('配置文件是符号链接，拒绝自动替换，请先人工确认')
     if CONFIG.exists():
         if META.exists() and BIN.exists():
             log('已部署 V2.0，进入管理面板'); menu(); return
-        if META.exists() and not BIN.exists():
-            if not yes('检测到保留的 V2.0 配置，使用原节点信息重新安装？'): return
-            cfg=migrate_config(read_json(CONFIG)); meta=read_json(META)
+        if META.exists():
+            if reuse_existing_nodes('检测到保留的 V2.0 配置，使用原节点信息重新安装？'):
+                cfg=migrate_config(read_json(CONFIG)); meta=read_json(META)
+                with tempfile.TemporaryDirectory(prefix='singbox-core-') as td:
+                    core=download_core(pathlib.Path(td)); install_transaction(cfg,meta,core,fresh=not UNIT.exists())
+                log('重新安装完成，节点信息保留'); show_nodes(cfg,meta); return
+        elif reuse_existing_nodes('检测到旧版配置：保留节点凭据、端口、证书及路由并迁移？'):
+            cfg=migrate_config(read_json(CONFIG)); meta=meta_for_old(cfg)
             with tempfile.TemporaryDirectory(prefix='singbox-core-') as td:
-                core=download_core(pathlib.Path(td)); install_transaction(cfg,meta,core,fresh=not UNIT.exists())
-            log('重新安装完成，节点信息保留'); show_nodes(cfg,meta); return
-        if not yes('检测到旧版配置：保留节点凭据、端口、证书及路由并迁移？（不重新部署）'): return
-        cfg=migrate_config(read_json(CONFIG)); meta=meta_for_old(cfg)
-        with tempfile.TemporaryDirectory(prefix='singbox-core-') as td:
-            core=download_core(pathlib.Path(td)); install_transaction(cfg,meta,core)
-        log('旧版迁移完成，原有节点凭据未重新生成'); show_nodes(cfg,meta); return
-    # Refuse to overwrite an existing service without a configuration.
-    if UNIT.exists() or active(): raise Abort('存在 sing-box 服务但无预期配置，请人工检查')
+                core=download_core(pathlib.Path(td)); install_transaction(cfg,meta,core)
+            log('旧版迁移完成，原有节点凭据未重新生成'); show_nodes(cfg,meta); return
+        # N: fall through, keep old files and service until the validated install transaction.
+        log('已选择全新安装；新配置校验通过后将备份原配置，原节点信息不自动沿用')
+    elif UNIT.exists() or active():
+        # Refuse to overwrite an existing service without a configuration.
+        raise Abort('存在 sing-box 服务但无预期配置，请人工检查')
+    deploy_fresh()
+
+
+def deploy_fresh():
     payload=os.environ.get('SB_RELAY_PAYLOAD','')
     print('========== Sing-box 多协议一键部署 ==========' )
     mode='2' if payload else ask('1) 落地机部署\n2) 线路机部署\n0) 退出\n请选择: ')
-    if mode=='0': return
+    if mode=='0':
+        log('已取消安装，原配置未修改'); return
     if mode not in ('1','2'): raise Abort('无效安装模式')
     protos=choose_protocols(); host=get_host(); name=ask('节点名称后缀（可空）: ')
     cfg=base_config(); meta={'schema':2,'nodes':{}}
@@ -826,6 +843,74 @@ def deploy():
     log('部署完成；输入 sb 管理'); show_nodes(cfg,meta)
 
 class SelfTests(unittest.TestCase):
+    def test_reuse_existing_nodes_prompt(self):
+        with mock.patch('builtins.input',side_effect=['invalid','N']), mock.patch.object(sys.modules[__name__],'warn') as warning:
+            self.assertFalse(reuse_existing_nodes('恢复？')); warning.assert_called_once()
+        with mock.patch('builtins.input',return_value='Y'):
+            self.assertTrue(reuse_existing_nodes('恢复？'))
+        with mock.patch('builtins.input',return_value=''):
+            self.assertFalse(reuse_existing_nodes('恢复？'))
+
+    def test_decline_reuse_enters_fresh_deploy(self):
+        for v2 in (True,False):
+            with self.subTest(v2=v2), tempfile.TemporaryDirectory() as td:
+                root=pathlib.Path(td); conf=root/'config.json'; meta=root/'meta.json'; unit=root/'service'; binary=root/'core'
+                old=base_config(); old['inbounds']=[{'tag':'old','type':'shadowsocks','listen_port':12345,'password':'old-secret'}]
+                atomic_json(conf,old)
+                if v2: atomic_json(meta,{'schema':2,'nodes':{'old':{}}})
+                # A legacy service or leftover V2 service must not trigger the no-config guard.
+                unit.write_text('existing service')
+                def inspect_candidate(cfg,metadata,core,fresh=False):
+                    self.assertTrue(fresh); self.assertEqual(read_json(conf),old)
+                    self.assertEqual([i['tag'] for i in cfg['inbounds']],['ss-in'])
+                    self.assertNotEqual(cfg['inbounds'][0]['password'],'old-secret')
+                    self.assertEqual(set(metadata['nodes']),{'ss-in'})
+                with mock.patch.multiple(sys.modules[__name__],CONFIG=conf,META=meta,UNIT=unit,BIN=binary), mock.patch.dict(os.environ,{},clear=True), mock.patch('builtins.input',side_effect=['N','1','1','example.org','','23456','2']) as prompts, mock.patch.object(sys.modules[__name__],'download_core',return_value=binary), mock.patch.object(sys.modules[__name__],'listener_ports',return_value=set()), mock.patch.object(sys.modules[__name__],'active') as is_active, mock.patch.object(sys.modules[__name__],'install_transaction',side_effect=inspect_candidate) as install, mock.patch.object(sys.modules[__name__],'show_nodes'), mock.patch.object(sys.modules[__name__],'migrate_config') as migrate:
+                    deploy(); install.assert_called_once(); migrate.assert_not_called(); is_active.assert_not_called()
+                    self.assertEqual(prompts.call_count,7)
+                self.assertEqual(read_json(conf),old)
+
+    def test_accept_reuse_preserves_nodes(self):
+        for v2 in (True,False):
+            with self.subTest(v2=v2), tempfile.TemporaryDirectory() as td:
+                root=pathlib.Path(td); conf=root/'config.json'; meta=root/'meta.json'; binary=root/'core'; unit=root/'unit'
+                old=base_config(); atomic_json(conf,old); old_meta={'schema':2,'nodes':{'old':{}}}
+                if v2: atomic_json(meta,old_meta)
+                with mock.patch.multiple(sys.modules[__name__],CONFIG=conf,META=meta,BIN=binary,UNIT=unit), mock.patch('builtins.input',return_value='y'), mock.patch.object(sys.modules[__name__],'download_core',return_value=binary), mock.patch.object(sys.modules[__name__],'meta_for_old',return_value=old_meta), mock.patch.object(sys.modules[__name__],'install_transaction') as install, mock.patch.object(sys.modules[__name__],'show_nodes'), mock.patch.object(sys.modules[__name__],'deploy_fresh') as fresh:
+                    deploy(); fresh.assert_not_called()
+                    if v2: install.assert_called_once_with(old,old_meta,binary,fresh=True)
+                    else: install.assert_called_once_with(old,old_meta,binary)
+
+    def test_decline_then_cancel_keeps_config(self):
+        for v2 in (True,False):
+            with self.subTest(v2=v2), tempfile.TemporaryDirectory() as td:
+                root=pathlib.Path(td); conf=root/'config.json'; meta=root/'meta.json'; old=base_config(); atomic_json(conf,old)
+                if v2: atomic_json(meta,{'schema':2,'nodes':{}})
+                before=conf.read_bytes(); meta_before=meta.read_bytes() if v2 else None
+                with mock.patch.multiple(sys.modules[__name__],CONFIG=conf,META=meta,BIN=root/'bin',UNIT=root/'unit'), mock.patch.dict(os.environ,{},clear=True), mock.patch('builtins.input',side_effect=['n','0']), mock.patch.object(sys.modules[__name__],'download_core') as download, mock.patch.object(sys.modules[__name__],'install_transaction') as install:
+                    deploy(); download.assert_not_called(); install.assert_not_called()
+                self.assertEqual(conf.read_bytes(),before); self.assertEqual(meta.read_bytes() if meta.exists() else None,meta_before)
+
+    def test_orphan_service_guard_remains(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=pathlib.Path(td); unit=root/'service'; unit.touch()
+            with mock.patch.multiple(sys.modules[__name__],CONFIG=root/'config.json',META=root/'meta.json',BIN=root/'bin',UNIT=unit), mock.patch.object(sys.modules[__name__],'deploy_fresh') as fresh:
+                with self.assertRaisesRegex(Abort,'无预期配置'): deploy()
+                fresh.assert_not_called()
+
+    def test_fresh_install_rollback_with_retained_config(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=pathlib.Path(td); conf=root/'config.json'; meta=root/'meta.json'; unit=root/'service'; binary=root/'bin'; panel=root/'sb'; candidate=root/'downloaded-core'
+            old=base_config(); old_meta={'schema':2,'nodes':{'old':{}}}; atomic_json(conf,old); atomic_json(meta,old_meta); candidate.write_bytes(b'new core')
+            # A leftover exact V2 service definition is allowed when the old core is missing.
+            with mock.patch.multiple(sys.modules[__name__],ROOT=root,CONFIG=conf,META=meta,BACKUPS=root/'backups',UNIT=unit,BIN=binary,PANEL=panel,FAMILY='alpine'), mock.patch.object(sys.modules[__name__],'check_config'), mock.patch.object(sys.modules[__name__],'panel_bytes',return_value=b'new panel'), mock.patch.object(sys.modules[__name__],'active',return_value=False), mock.patch.object(sys.modules[__name__],'enabled',return_value=False), mock.patch.object(sys.modules[__name__],'svc'), mock.patch.object(sys.modules[__name__],'enable'), mock.patch.object(sys.modules[__name__],'reload_units'), mock.patch.object(sys.modules[__name__],'health',side_effect=Abort('模拟新服务启动失败')):
+                original_unit=service_definition(); unit.write_bytes(original_unit)
+                new=base_config(); new['inbounds']=[{'tag':'new'}]
+                with self.assertRaisesRegex(Abort,'模拟新服务启动失败'): install_transaction(new,{'new':True},candidate,fresh=True)
+                self.assertEqual(read_json(conf),old); self.assertEqual(read_json(meta),old_meta); self.assertEqual(unit.read_bytes(),original_unit)
+                self.assertFalse(binary.exists()); self.assertFalse(panel.exists())
+                folders=list((root/'backups').glob('deploy-*')); self.assertEqual(len(folders),1); self.assertEqual(read_json(folders[0]/'config.json'),old)
+
     def test_migration_preserves(self):
         old={'inbounds':[{'type':'vless','tag':'vless-in','listen_port':12345,'sniff':True,'users':[{'uuid':'unchanged'}],'tls':{'reality':{'private_key':'unchanged'}}}], 'outbounds':[{'type':'shadowsocks','tag':'landing-out','password':'p'}], 'route':{'rules':[{'inbound':'vless-in','outbound':'landing-out'}]}}
         c=migrate_config(old); self.assertEqual(c['inbounds'][0]['users'],old['inbounds'][0]['users']); self.assertEqual(c['inbounds'][0]['tls'],old['inbounds'][0]['tls']); self.assertTrue(old['inbounds'][0]['sniff']); self.assertEqual(c['route']['rules'][0]['action'],'sniff'); self.assertEqual(c['route']['final'],'landing-out'); self.assertEqual(c,migrate_config(c))
